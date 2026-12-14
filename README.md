@@ -288,6 +288,14 @@ else). Or with [Zadig](https://zadig.akeo.ie/), as before: **Options ->
 List All Devices**, pick **Switch Frame Tap** (USB ID 1209 5F1E - make sure
 it is that one), choose **WinUSB** and **Install Driver**.
 
+If Wi-Fi works but USB stays on the waiting screen, check Device Manager for
+**Switch Frame Tap** (USB ID `1209:5F1E`). Code 28 means Windows sees the
+device but has no driver for it. Older viewers can miss the device entirely
+in this state. Select USB in the current viewer and use **Install the USB
+driver**. To verify the connection in PowerShell, run
+`./SwitchFrameTap.exe --check | Select-String 'usb:'` from the viewer folder.
+Look for `open: yes`. A working SysDVR driver covers a different USB ID.
+
 **2b. The PC viewer on Linux** (any distribution - Ubuntu, Fedora, Arch,
 Bazzite, SteamOS - x86_64). Unpack `switch-frame-tap-<version>-linux.tar.gz` and
 run `./install.sh`: it puts **Switch Frame Tap** in the applications menu and

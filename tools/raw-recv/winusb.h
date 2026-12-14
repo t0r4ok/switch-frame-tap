@@ -15,6 +15,7 @@
  * viewer waits for it on a thread and copies that log into viewer.log. */
 #ifdef _WIN32
 #include <setupapi.h>
+#include <cfgmgr32.h>
 #include <newdev.h>
 #include <objbase.h>
 
@@ -63,6 +64,20 @@ static int drv_find(HDEVINFO *set_out, SP_DEVINFO_DATA *dev_out, wchar_t *inst, 
     }
     SetupDiDestroyDeviceInfoList(set);
     return 0;
+}
+
+/* Windows can see 1209:5F1E before libusb can enumerate it. Only offer
+ * installation for a present device with Code 28. No elevation for discovery. */
+static int drv_missing(void)
+{
+    HDEVINFO set;
+    SP_DEVINFO_DATA dev;
+    wchar_t inst[512];
+    if (!drv_find(&set, &dev, inst, 512)) return 0;
+    ULONG status = 0, problem = 0;
+    CONFIGRET rc = CM_Get_DevNode_Status(&status, &problem, dev.DevInst, 0);
+    SetupDiDestroyDeviceInfoList(set);
+    return rc == CR_SUCCESS && (status & DN_HAS_PROBLEM) && problem == CM_PROB_FAILED_INSTALL;
 }
 
 static void drv_log_prop(HDEVINFO set, SP_DEVINFO_DATA *dev, DWORD prop, const char *name)

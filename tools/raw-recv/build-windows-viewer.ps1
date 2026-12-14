@@ -359,7 +359,7 @@ if ($UseMin) {
 
 Push-Location $B
 try {
-    & $Zig @cc $Src $Rc $SdlLib $UsbLib @ffLibs "-lshell32" "-lws2_32" "-lsetupapi" "-lole32" "-ladvapi32" "-Wl,--subsystem,windows" "-o" $Exe
+    & $Zig @cc $Src $Rc $SdlLib $UsbLib @ffLibs "-lshell32" "-lws2_32" "-lsetupapi" "-lole32" "-ladvapi32" "-lcfgmgr32" "-Wl,--subsystem,windows" "-o" $Exe
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location

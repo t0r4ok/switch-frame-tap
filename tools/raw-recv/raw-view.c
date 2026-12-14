@@ -2921,6 +2921,15 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
                 if (said != 1) fprintf(stderr, "usb: the Switch is present but cannot be opened (%s)\n", libusb_error_name(err));
                 app_title_cannot_open(win, err);
                 said = 1;
+#ifdef _WIN32
+            } else if (drv_missing()) {
+                if (said != 3) {
+                    fprintf(stderr, "usb: Windows sees Switch Frame Tap (1209:5f1e) without a driver (Code 28), missing from libusb\n");
+                    SDL_SetWindowTitle(win, "Switch Frame Tap - install the USB driver (Windows Code 28)");
+                }
+                g_menu_state = MENU_NODRIVER;
+                said = 3;
+#endif
             } else if (conflict_on_bus(ctx, other, sizeof(other))) {
                 snprintf(g_menu_other, sizeof(g_menu_other), "%s", other);
                 if (said != 2) {
@@ -3559,6 +3568,12 @@ static int run_check(const char *net_host)
                 wrong++;
             }
         }
+#ifdef _WIN32
+        if (!sft && drv_missing()) {
+            printf("usb: Windows sees Switch Frame Tap (1209:5f1e) without a driver (Code 28). Use Install the USB driver in the viewer.\n");
+            sft++;
+        }
+#endif
         if (!sft && !wrong) printf("usb: no Switch Frame Tap device (is the console on USB mode and the cable in?)\n");
         if (list) libusb_free_device_list(list, 1);
         libusb_exit(ctx);
