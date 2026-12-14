@@ -74,7 +74,10 @@ function Expand-ZipTo([string]$Zip, [string]$Dest) {
 function Expand-TarGzTo([string]$Archive, [string]$Dest) {
     if (Test-Path $Dest) { Remove-Item -Recurse -Force $Dest }
     Ensure-Dir $Dest
-    & tar.exe -xzf $Archive -C $Dest
+    # devkitPro's MSYS tar interprets drive letters as remote host names.
+    $tar = Join-Path $env:SystemRoot "System32\tar.exe"
+    if (-not (Test-Path -LiteralPath $tar)) { $tar = "tar.exe" }
+    & $tar -xzf $Archive -C $Dest
     if ($LASTEXITCODE -ne 0) { throw "tar extract failed: $Archive" }
 }
 
@@ -356,7 +359,7 @@ if ($UseMin) {
 
 Push-Location $B
 try {
-    & $Zig @cc $Src $Rc $SdlLib $UsbLib @ffLibs "-lshell32" "-lws2_32" "-Wl,--subsystem,windows" "-o" $Exe
+    & $Zig @cc $Src $Rc $SdlLib $UsbLib @ffLibs "-lshell32" "-lws2_32" "-lsetupapi" "-lole32" "-ladvapi32" "-Wl,--subsystem,windows" "-o" $Exe
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 } finally {
     Pop-Location
