@@ -116,13 +116,12 @@ namespace ams::mitm::applet {
      * Called from the stream loop; UsbByeStop at the start and end of a
      * session forgets one from outside it.
      * v0.7.20: a thread of its own reads the OUT endpoint (StartUsbOutReader);
-     * UsbOutPark before usb:ds goes, UsbOutUnpark once it is back. */
+     * UsbOutPark before usb:ds goes, StartUsbOutReader once it is back. */
     bool UsbViewerSaidBye();
     void SetScreenOffNow(bool on);   /* v0.7.12: sftap 4 */
     void UsbByeStop();
     void StartUsbOutReader();
-    void UsbOutPark();
-    void UsbOutUnpark();
+    bool UsbOutPark();
 
     /* M86: true if a host program is reading the stream endpoint right now.
      * Sends one empty SFTR header (length 0, which raw-view skips) and waits
@@ -156,7 +155,8 @@ namespace ams::mitm::applet {
     void SetViewerReason(ViewerReason r);
     /* v0.7.11: USB follows the stream switch (VIC worker thread only) */
     void UsbFollowStreamSwitch();
-    void NoteUsbLeftAlone();
+    unsigned ConnectionStatus();
+    bool ConnectionChanging();
 
 
     /* v0.7.13: ServerManager::LoopProcess aborts the whole module when one

@@ -41,6 +41,7 @@ namespace ams::mitm::applet {
      * (instead of the viewer mode's descriptors); starts the EP0 and sender
      * threads */
     bool UvcSetupDevice();
+    bool UvcStopDevice();
 
     /* the committed frame size: 1920x1080 or 1280x720 (NV12: 1280x720 or 768x432) */
     void UvcFrameSize(u32 *w, u32 *h);

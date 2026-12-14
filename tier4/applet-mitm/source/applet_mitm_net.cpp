@@ -3,6 +3,7 @@
  * SysDVR's sysmodule (GPL-2.0, sysmodule/source/net/sockets.c).
  */
 #include "applet_mitm_net.hpp"
+#include "live_connection.hpp"
 #include "applet_mitm_sm.hpp"
 #include "applet_mitm_log.hpp"
 #include "applet_mitm_nv.hpp"
@@ -141,11 +142,14 @@ namespace ams::mitm::applet {
             }
         }
 
-        void NetThread(void *) {
+        constinit sft::connection::Gate g_net_gate;
+        constinit std::atomic<bool> g_init_failed{false};
+
+        void RunNetwork() {
             /* wait for a network: nifm reports an IP once the console is online */
             ::Result rc = 0;
             {
-            SmUse sm_net;   /* v0.7.10: sm only for these two (this thread never returns) */
+            SmUse sm_net;   /* v0.7.10: sm only for service initialization */
             rc = nifmInitialize(NifmServiceType_User);
             if (R_FAILED(rc)) { LogLine("net: nifmInitialize rc=0x%x - no network transport", rc); return; }
             const BsdInitConfig cfg = {
@@ -159,7 +163,7 @@ namespace ams::mitm::applet {
             rc = bsdInitialize(&cfg, 3, BsdServiceType_User);
             }
             LogLine("net: bsd:u with %zu KB of transfer memory rc=0x%x", TmemSize / 1024, rc);
-            if (R_FAILED(rc)) { return; }
+            if (R_FAILED(rc)) { nifmExit(); return; }
 
             int ls = -1, us = -1;
             u32 last_ip = 0;
@@ -167,13 +171,14 @@ namespace ams::mitm::applet {
             /* v0.7.20: what the viewer sent, a message possibly cut in two */
             u8 got[96];
             size_t have = 0;
-            for (;; ++tick) {
+            for (; g_net_gate.Active(); ++tick) {
                 VPadTick();
                 u32 ip = 0, mask = 0, gw = 0, dns1 = 0, dns2 = 0;
                 if (R_FAILED(nifmGetCurrentIpConfigInfo(&ip, &mask, &gw, &dns1, &dns2))) {
                     mask = 0;
                     if (R_FAILED(nifmGetCurrentIpAddress(&ip))) { ip = 0; }
                 }
+                if (!g_net_gate.Active()) { break; }
                 g_ip = ip;
                 if (ip != 0) {
                     NifmInternetConnectionType ctype = NifmInternetConnectionType_WiFi;
@@ -215,6 +220,7 @@ namespace ams::mitm::applet {
                     pollfd cp = { c, POLLIN, 0 };
                     if (bsdPoll(&cp, 1, 250) > 0 && (cp.revents & (POLLIN | POLLHUP | POLLERR))) {
                         const ssize_t n = bsdRecv(c, got + have, sizeof(got) - have, 0);
+                        if (!g_net_gate.Active()) { break; }
                         if (n <= 0) { NetDropClient("the viewer closed the connection"); have = 0; continue; }
                         have += static_cast<size_t>(n);
                         namespace vm = sft::viewermsg;
@@ -253,7 +259,7 @@ namespace ams::mitm::applet {
                 pollfd pf = { ls, POLLIN, 0 };
                 const int pr = bsdPoll(&pf, 1, 250);
                 if (pr < 0) { bsdClose(ls); ls = -1; continue; }
-                if (pr == 0) { continue; }
+                if (pr == 0 || !g_net_gate.Active()) { continue; }
                 sockaddr_in from = {};
                 socklen_t fl = sizeof(from);
                 const int c = bsdAccept(ls, reinterpret_cast<sockaddr *>(&from), &fl);
@@ -291,23 +297,57 @@ namespace ams::mitm::applet {
                 LogLine("net: auto keyframe for new viewer");
                 g_client = c;
             }
+            // Only the VIC worker requests stop, after draining the last frame.
+            NetDropClient("connection changed");
+            if (ls >= 0) { bsdClose(ls); }
+            if (us >= 0) { bsdClose(us); }
+            g_ip = 0;
+            g_net_wired = false;
+            bsdExit();
+            nifmExit();
+        }
+
+        void NetThread(void *) {
+            for (;;) {
+                if (g_net_gate.Active()) {
+                    RunNetwork();
+                    if (g_net_gate.Active()) {
+                        g_init_failed = true;
+                        while (g_net_gate.Active()) { os::SleepThread(TimeSpan::FromMilliSeconds(100)); }
+                    }
+                }
+                g_net_gate.Park();
+                os::SleepThread(TimeSpan::FromMilliSeconds(100));
+            }
         }
 
     }
 
-    void StartNet() {
-        if (!g_net_armed) { return; }
-        SFT_ABORT_UNLESS(os::CreateThread(&g_net_thread, NetThread, nullptr, g_net_stack, sizeof(g_net_stack), ThreadBasePriority()));
-        os::SetThreadNamePointer(&g_net_thread, "applet-mitm.Net");
-        os::StartThread(&g_net_thread);
-        NoteThread(&g_net_thread);
-        SFT_ABORT_UNLESS(os::CreateThread(&g_send_thread, SendThread, nullptr, g_send_stack, sizeof(g_send_stack), ThreadBasePriority()));
-        os::SetThreadNamePointer(&g_send_thread, "applet-mitm.NetSend");
-        os::StartThread(&g_send_thread);
-        NoteThread(&g_send_thread);
+    bool StartNet() {
+        static bool sender = false, listener = false;
+        if (!sender) {
+            if (R_FAILED(os::CreateThread(&g_send_thread, SendThread, nullptr, g_send_stack, sizeof(g_send_stack), ThreadBasePriority()))) { return false; }
+            os::SetThreadNamePointer(&g_send_thread, "applet-mitm.NetSend");
+            os::StartThread(&g_send_thread);
+            NoteThread(&g_send_thread);
+            sender = true;
+        }
+        if (!listener) {
+            if (R_FAILED(os::CreateThread(&g_net_thread, NetThread, nullptr, g_net_stack, sizeof(g_net_stack), ThreadBasePriority()))) { return false; }
+            os::SetThreadNamePointer(&g_net_thread, "applet-mitm.Net");
+            os::StartThread(&g_net_thread);
+            NoteThread(&g_net_thread);
+            listener = true;
+        }
+        g_init_failed = false;
+        g_net_gate.Start();
+        return true;
     }
 
-    bool NetClientPresent() { return g_net_armed && g_client.load() >= 0; }
+    bool StopNet() { return g_net_gate.Stop(); }
+    bool NetFailed() { return g_net_gate.Active() && g_init_failed.load(); }
+
+    bool NetClientPresent() { return g_net_gate.Active() && g_client.load() >= 0; }
 
     u32 NetIp() { return g_ip.load(); }
 

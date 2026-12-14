@@ -91,8 +91,8 @@ namespace ams::mitm::applet::armfile {
      *   audio             = 1 | 0 (default 1)        -> audio    (v0.3: game audio from grc:d)
      *   usb_mode          = viewer | webcam          -> uvc      (v0.4: a UVC camera, read at boot)
      *   encoder_test      = 1                        -> nvab     (v0.6: the bitrate experiment; not in the manager)
-     *   connection        = usb | webcam | network   -> usb / usb uvc / net (v0.7: one at a time, read at
-     *                                                  boot; network leaves USB alone entirely)
+     *   connection        = usb | webcam | network   -> usb / usb uvc / net (v0.7: one at a time, loaded at
+     *                                                  boot and on reload, network leaves USB alone)
      *                       | webcam-any             -> usb uvc uvcraw (v0.7.7: uncompressed NV12, any camera app)
      *   (usb_mode = webcam and network = 1, the v0.4-v0.7 test keys, still mean webcam / network)
      *   detach_on_home    = 0                        -> nodethome (keep session through HOME;

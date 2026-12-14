@@ -69,8 +69,7 @@ namespace sftini {
         FILE *f = std::fopen(Path, "wb");
         if (f == nullptr) { return false; }
         const bool ok = std::fwrite(s.data(), 1, s.size(), f) == s.size();
-        std::fclose(f);
-        return ok;
+        return std::fclose(f) == 0 && ok;
     }
 
 }

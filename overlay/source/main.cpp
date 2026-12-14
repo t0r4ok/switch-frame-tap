@@ -27,6 +27,8 @@
 #include <cstring>
 #include "../../common/sound_patch.hpp"
 #include "../../common/config_ini.hpp"
+#include "../../tier4/applet-mitm/source/live_connection.hpp"
+namespace conn = sft::connection;
 
 namespace {
 
@@ -91,9 +93,8 @@ namespace {
     }
 
     /* v0.7.18: the module reads config.ini again (sftap 2, as the app does after saving) */
-    void SftapReload() {
-        if (!SftapConnect()) { return; }
-        serviceDispatch(&g_sftap, 2);
+    bool SftapReload() {
+        return SftapConnect() && R_SUCCEEDED(serviceDispatch(&g_sftap, 2));
     }
 
     /* v0.7.12: screen off while streaming - now (sftap 4); config.ini keeps it */
@@ -260,6 +261,30 @@ namespace {
                     m_tick = 0;
                 });
                 list->addItem(m_toggle);
+                if (m_have && (m_st.reserved3 & conn::Supported)) {
+                    m_selection = conn::Index(m_st.reserved3);
+                    m_connection = new tsl::elm::ListItem("Connection", conn::Labels[m_selection]);
+                    m_connection->setClickListener([this](u64 keys) {
+                        if (keys & (HidNpadButton_Left | HidNpadButton_Right)) {
+                            m_selection = (m_selection + ((keys & HidNpadButton_Left) ? 3 : 1)) % 4;
+                            m_selecting = true;
+                            m_connection->setValue(std::string(conn::Labels[m_selection]) + " (A)", true);
+                            return true;
+                        }
+                        if (!(keys & HidNpadButton_A) || !m_have) { return false; }
+                        bool saved = false;
+                        tsl::hlp::doWithSDCardHandle([&] { saved = sftini::Set("connection", conn::Keys[m_selection]); });
+                        if (!saved || !SftapReload()) {
+                            m_selecting = true;
+                            m_connection->setValue(saved ? "Retry reload" : "Save failed", true);
+                        } else {
+                            m_selecting = false;
+                            m_tick = 0;
+                        }
+                        return true;
+                    });
+                    list->addItem(m_connection);
+                }
                 m_app = new tsl::elm::ListItem("Stream this app");
                 m_app->setClickListener([this](u64 keys) {
                     if ((keys & HidNpadButton_A) && m_have && m_st.version >= 3 && m_st.app_tid != 0) {
@@ -399,6 +424,12 @@ namespace {
             void Refresh() {
                 m_have = SftapStatus(&m_st);
                 m_status = StatusText(m_have, m_st);
+                if (m_connection && m_have && !m_selecting) {
+                    const bool changing = m_st.reserved3 & conn::Switching;
+                    const bool failed = m_st.reserved3 & conn::Failed;
+                    m_selection = conn::Index(m_st.reserved3);
+                    m_connection->setValue(changing ? "Switching..." : failed ? "Retry (A)" : conn::Labels[m_selection], changing || failed);
+                }
                 if (m_have && m_st.state == LiveState_Streaming && m_st.game_fps_x10 != 0) {
                     char b[64];
                     std::snprintf(b, sizeof(b), "game %u.%u fps", m_st.game_fps_x10 / 10, m_st.game_fps_x10 % 10);
@@ -426,6 +457,9 @@ namespace {
             u32 m_tick = 0;
             std::string m_status, m_game;
             tsl::elm::ToggleListItem *m_toggle = nullptr;
+            tsl::elm::ListItem *m_connection = nullptr;
+            int m_selection = 0;
+            bool m_selecting = false;
             tsl::elm::ListItem *m_app = nullptr;
             tsl::elm::ListItem *m_modes[4] = {};
             tsl::elm::ToggleListItem *m_patch = nullptr;

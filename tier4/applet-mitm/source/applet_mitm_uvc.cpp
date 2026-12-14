@@ -6,6 +6,7 @@
  * stream instead of grc:d.
  */
 #include "applet_mitm_uvc.hpp"
+#include "live_connection.hpp"
 #include "applet_mitm_log.hpp"
 
 namespace ams::mitm::applet {
@@ -271,9 +272,16 @@ namespace ams::mitm::applet {
         alignas(os::ThreadStackAlignment) constinit u8 g_ep0_stack[16_KB];
         constinit os::ThreadType g_ep0_thread;
 
+        constinit sft::connection::Gate g_ep0_gate;
         void Ep0Thread(void *) {
             bool configured = false;
             for (;;) {
+                if (!g_ep0_gate.Active()) {
+                    configured = false;
+                    g_ep0_gate.Park();
+                    os::SleepThread(TimeSpan::FromMilliSeconds(100));
+                    continue;
+                }
                 UsbState st = UsbState_Detached;
                 if (R_FAILED(usbDsGetState(&st)) || st != UsbState_Configured) {
                     if (configured) {
@@ -289,7 +297,7 @@ namespace ams::mitm::applet {
                 s32 idx = -1;
                 if (R_FAILED(waitMulti(&idx, 100000000ull, waiterForEvent(&g_vc_intf->SetupEvent), waiterForEvent(&g_vs_intf->SetupEvent)))) { continue; }
                 /* a negotiation is a burst: serve until 20 ms pass without a request */
-                for (;;) {
+                while (g_ep0_gate.Active()) {
                     bool any = ServiceSetup(g_vc_intf);
                     any |= ServiceSetup(g_vs_intf);
                     if (!any && R_FAILED(waitMulti(&idx, 20000000ull, waiterForEvent(&g_vc_intf->SetupEvent), waiterForEvent(&g_vs_intf->SetupEvent)))) { break; }
@@ -395,6 +403,8 @@ namespace ams::mitm::applet {
         LogLine("---- USB: webcam mode (UVC 1.5, %s, 1209:5F1F) ----", g_uvc_raw ? "uncompressed NV12 - any camera app" : "H.264");
         ::Result rc = usbDsInitialize();
         if (R_FAILED(rc)) { LogLine("   usbDsInitialize rc=0x%x", rc); return false; }
+        bool ready = false;
+        ON_SCOPE_EXIT { if (!ready) { usbDsExit(); } };
         u8 iMan = 0, iProd = 0, iSer = 0;
         static const u16 langs[1] = { 0x0409 };
         rc = usbDsAddUsbLanguageStringDescriptor(nullptr, langs, 1);
@@ -475,14 +485,39 @@ namespace ams::mitm::applet {
         DefaultProbe(&g_probe, 1);
         g_commit = g_probe;
 
-        SFT_ABORT_UNLESS(os::CreateThread(&g_ep0_thread, Ep0Thread, nullptr, g_ep0_stack, sizeof(g_ep0_stack), ThreadBasePriority()));
-        os::SetThreadNamePointer(&g_ep0_thread, "applet-mitm.UvcEp0");
-        os::StartThread(&g_ep0_thread);
-        NoteThread(&g_ep0_thread);
-        SFT_ABORT_UNLESS(os::CreateThread(&g_send_thread, SendThread, nullptr, g_send_stack, sizeof(g_send_stack), ThreadBasePriority()));
-        os::SetThreadNamePointer(&g_send_thread, "applet-mitm.UvcSend");
-        os::StartThread(&g_send_thread);
-        NoteThread(&g_send_thread);
+        g_last_error = ERR_NONE;
+        g_frame_index = 1;
+        s_drop_run = 0;
+        g_fid = 0;
+        static bool sender = false, control = false;
+        if (!sender) {
+            if (R_FAILED(os::CreateThread(&g_send_thread, SendThread, nullptr, g_send_stack, sizeof(g_send_stack), ThreadBasePriority()))) { return false; }
+            os::SetThreadNamePointer(&g_send_thread, "applet-mitm.UvcSend");
+            os::StartThread(&g_send_thread);
+            NoteThread(&g_send_thread);
+            sender = true;
+        }
+        if (!control) {
+            if (R_FAILED(os::CreateThread(&g_ep0_thread, Ep0Thread, nullptr, g_ep0_stack, sizeof(g_ep0_stack), ThreadBasePriority()))) { return false; }
+            os::SetThreadNamePointer(&g_ep0_thread, "applet-mitm.UvcEp0");
+            os::StartThread(&g_ep0_thread);
+            NoteThread(&g_ep0_thread);
+            control = true;
+        }
+        ready = true;
+        g_ep0_gate.Start();
+        return true;
+    }
+
+    bool UvcStopDevice() {
+        if (!g_ep0_gate.Stop()) { return false; }
+        std::scoped_lock lk(g_send_lock);
+        if (g_send_busy) { return false; }
+        g_uvc_streaming = false;
+        g_uvc_new_consumer = false;
+        usbDsExit();
+        g_video_ep = nullptr;
+        g_vc_intf = g_vs_intf = nullptr;
         return true;
     }
 

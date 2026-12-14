@@ -47,6 +47,7 @@ namespace ams::mitm::applet {
                                 bit 5 - and the system overlays;
                                 SwitchU coexistence: bit 6 - NeedHeadroom (donor about to remount;
                                 SwitchU should reclaim GPU and AckHeadroom).
+                                Bit 7: live connection selection, bit 8: switching, bit 9: startup failed.
                                 Requested MB is GetDonorCap (cmd 13), not shot_fails. */
     };
     static_assert(sizeof(StreamStatus) == 64);

@@ -69,7 +69,7 @@ the viewer on your PC, start a game.
 3. Plug the Switch into the PC (handheld), open the viewer and start a game.
    To stream over the network instead (to play docked, or to a TV with the
    Android app), set
-   **Connection** to **Network** in the Switch app, restart the console, and
+   **Connection** to **Network** in the Switch app, select **Apply connection**, and
    pick **Network** in the viewer (**Tab**).
 
 After that, the apps keep themselves up to date: the Switch app's **Updates**
@@ -491,6 +491,28 @@ menu and the overlays in the stream, controls from the viewer), **Extras** (belo
 at once - a running stream restarts with them. Settings live in
 `sdmc:/config/switch-frame-tap/config.ini`.
 
+### Switch connections during play
+
+This branch needs its matching sysmodule. Restart once after installing it.
+Subsequent connection changes end the current session and open the new
+transport without rebooting. Stop any recording before switching.
+
+- **Manager** — open **Stream**, choose **Connection**, then select **Apply connection**.
+  Browsing modes alone does not save or switch anything.
+- **Tesla / Ultrahand overlay** — highlight **Connection**, choose with Left or
+  Right and press A to apply. This control only appears with a compatible module.
+- **PC viewer** — press **Tab** to match USB or Network. For either webcam
+  mode, close the previous camera source and reopen the new one after USB
+  enumeration. Network covers Wi-Fi and wired LAN. Use a trusted network.
+
+Allow several seconds for an active session to drain. If Stream is off the
+selection is saved and takes effect when enabled. If setup fails, free the
+USB port or restore network access and apply again. An offline network can
+wait for an address. Older modules still require a restart. A test arm file
+overrides config.ini. HOME and overlay capture flags still apply at boot.
+
+See the [experimental build and test checklist](docs/live-connections.md).
+
 **Stream volume** (app or overlay, Left/Right) sets how loud the game is in
 the viewer, 0-100% in steps of 5, at once; the console's speakers are unchanged.
 
@@ -559,8 +581,8 @@ it records, but a game that blocks recording is silent in it.)
 
 ### Webcam mode
 
-Set **Connection** to one of the two webcams in the manager and restart the
-console: the Switch then shows up on the PC as a USB camera, **Switch Frame
+Set **Connection** to one of the two webcams in the manager and select
+**Apply connection**. The Switch then shows up on the PC as a USB camera, **Switch Frame
 Tap Camera**. No viewer and no driver. The camera app picks the size; the
 picture is scaled to it.
 
@@ -591,8 +613,7 @@ app" camera stops at 720p.)
 - On Linux, `tools/raw-recv/uvc-check` (`make -C tools/raw-recv uvc-check`)
   streams either camera for a few seconds and reports frame rate and errors
   (`--size 1080|720|432`, `--shot frame.ppm` for the uncompressed one).
-- Changing the mode needs a restart (the USB descriptors are set at boot). Set
-  it back to **PC viewer** the same way.
+- To return to the viewer, choose **USB - PC viewer** and apply it.
 
 Measured (Linux, v4l2): H.264 60.0 fps at 1920x1080 and 60.1 fps at
 1280x720, 0 decode errors, first frame 0.4-0.8 s after the camera opens; OBS
@@ -605,8 +626,8 @@ The USB camera side follows Insektaure's
 
 ### Network streaming (play docked)
 
-Set **Connection** to **Network** in the manager and restart the Switch; in
-the viewer, press **Tab** until it says **Connection: Network** (it is
+Set **Connection** to **Network** in the manager and select **Apply connection**.
+In the viewer, press **Tab** until it says **Connection: Network** (it is
 remembered). With the Switch and the PC on the same network - Wi-Fi, a phone
 hotspot or the dock's LAN port - the viewer finds the console by itself: the
 address that worked last time, the console's broadcast, or a quick scan of the
@@ -741,7 +762,7 @@ to `sdmc:/applet-mitm.log` - how every development run was done.
 
 - **USB is handheld only** (docked, the dock owns the USB-C port); docked play
   streams over the network (v0.7.0), where the picture quality depends on the
-  network. One viewer at a time, and one connection (USB or network) per boot.
+  network. One viewer and one active connection at a time.
 - **1080p60 wants CPU 1785 MHz.** The frame copy runs on the CPU; at the stock
   1020 MHz it is slower and 1080p runs a little below 60 (still playable).
 - **Homebrew:** apps that run as applets (the homebrew menu from the Album)
@@ -769,8 +790,7 @@ to `sdmc:/applet-mitm.log` - how every development run was done.
   games that turn video capture off have no sound in the stream unless
   [Sound in no-record games](#sound-in-games-that-block-recording) is on.
 - **Webcam mode:** picture only; the H.264 camera has higher latency in OBS
-  than the viewer, the uncompressed one tops out at 720p25 (USB 2.0);
-  switching modes needs a restart.
+  than the viewer. The uncompressed one tops out at 720p25 (USB 2.0).
 - **Viewers: Windows, Linux (x86_64), macOS 12+ and Android 6+.** On Windows
   the viewer installs the USB driver once (a button; Zadig still works). Android plays the network
   stream (and USB on devices that can host it).
@@ -813,9 +833,9 @@ The PC never set up the Switch's port - most often a USB-C to USB-C cable,
 which can make the Switch the host. Use a USB-C to USB-A cable into a USB-A
 port ([#22](https://github.com/TomasUribe/switch-frame-tap/issues/22)).
 
-**Network: "connection refused".** The Switch is set to USB. Set
-**Connection** to **Network** in the manager or the overlay and restart the
-console - the connection is chosen once per boot ([#24](https://github.com/TomasUribe/switch-frame-tap/issues/24)).
+**Network connection refused.** Check that **Network** is applied in the manager
+or overlay, streaming is enabled and the Switch has an IP address. Match the
+viewer with Tab. Older builds choose the transport at boot ([#24](https://github.com/TomasUribe/switch-frame-tap/issues/24)).
 
 **One game is slow or flickers, the others are fine.** Check for a cheat file
 for it (`atmosphere/contents/<title id>/cheats/`): with cheats loaded, every

@@ -17,6 +17,7 @@
  * screens on a PC.
  */
 #include <switch.h>
+#include "../../tier4/applet-mitm/source/live_connection.hpp"
 #include <SDL2/SDL.h>
 #include <SDL2/SDL_ttf.h>
 #include <SDL2/SDL_image.h>
@@ -192,14 +193,14 @@ namespace {
         return R_SUCCEEDED(serviceDispatchIn(&g_sftap, 1, v));
     }
 
-    void SftapReload() {
-        if (SftapConnect()) { serviceDispatch(&g_sftap, 2); }
+    bool SftapReload() {
+        return SftapConnect() && R_SUCCEEDED(serviceDispatch(&g_sftap, 2));
     }
 
     /* ---- settings (config.ini) ------------------------------------------ */
 
     const char *const QualityNames[]  = { "High", "Medium", "Low" };
-    const char *const ConnKeys[]      = { "usb", "webcam", "webcam-any", "network" };
+    namespace conn = sft::connection;
     const char *const ConnNames[]     = { "USB - PC viewer", "USB - webcam (OBS)", "USB - webcam (any app)", "Network" };
     constexpr int ConnCount = 4, ConnNetwork = 3;
     const char *const QualityKeys[]   = { "high", "medium", "low" };
@@ -233,7 +234,7 @@ namespace {
         bool hb_docked = false;   /* v0.7.18: homebrew is told the console is docked (1080p); the next app started */
         bool viewer_input = false;/* v0.7.20: a controller on the viewer's PC plays the console; right away */
         bool update_betas = false;/* v0.7.14: "Check for updates" offers pre-releases too (this app's own key) */
-        int conn = 0;           /* v0.7: connection - 0 USB (PC viewer), 1 USB webcam, 2 (v0.7.7) USB webcam NV12, 3 network; from the next boot */
+        int conn = 0;           /* v0.7: connection - 0 USB (PC viewer), 1 USB webcam, 2 (v0.7.7) USB webcam NV12, 3 network */
     };
 
     bool IniGet(const std::string &ini, const char *key, std::string *out) {
@@ -305,7 +306,7 @@ namespace {
         if (f == nullptr) { return false; }
         char custom[96];
         sft::shotbuttons::Format(s.shot_mask, s.shot_capture, custom, sizeof(custom));
-        std::fprintf(f,
+        const int written = std::fprintf(f,
             "# Switch Frame Tap settings - written by the manager app; editing by hand is fine.\n"
             "# quality: high | medium | low  (high: the best picture and the most USB bandwidth)\n"
             "quality = %s\n"
@@ -347,7 +348,7 @@ namespace {
             "stream_volume = %u\n"
             "# connection: usb (the PC viewer over USB) | webcam (a USB camera for OBS; no sound) |\n"
             "#             webcam-any (an uncompressed USB camera for any camera app; no sound) |\n"
-            "#             network (the PC viewer over Wi-Fi or the dock's LAN port - play docked). Read at boot.\n"
+            "#             network (the PC viewer over Wi-Fi or the dock's LAN port - play docked).\n"
             "connection = %s\n"
             "# home_menu: 1 = also stream the HOME menu and the system applets when no game is on screen (beta). Read at boot.\n"
             "home_menu = %d\n"
@@ -362,9 +363,8 @@ namespace {
             "update_betas = %d\n",
             QualityKeys[s.quality], KeyframeFrames[s.keyframe], s.usb_gop, s.cap720 ? "720" : "1080", s.scale1080 ? 1 : 0, s.mem_boost ? 1 : 0,
             DelaySeconds[s.delay], s.any_fw ? 1 : 0, s.shot ? 1 : 0, s.shot_combo, custom, s.shot_album ? "album" : "app", s.detach_home ? 1 : 0, s.screen_off ? 1 : 0, s.early.c_str(),
-            s.audio ? 1 : 0, s.volume, ConnKeys[s.conn], s.home_menu ? 1 : 0, s.overlays ? 1 : 0, s.hb_docked ? 1 : 0, s.viewer_input ? 1 : 0, s.update_betas ? 1 : 0);
-        std::fclose(f);
-        return true;
+            s.audio ? 1 : 0, s.volume, conn::Keys[s.conn], s.home_menu ? 1 : 0, s.overlays ? 1 : 0, s.hb_docked ? 1 : 0, s.viewer_input ? 1 : 0, s.update_betas ? 1 : 0);
+        return std::fclose(f) == 0 && written >= 0;
     }
 
 
@@ -427,6 +427,7 @@ namespace {
 
     struct App {
         Settings set = LoadSettings();
+        int selected_conn = set.conn;
         StreamStatus st = {};
         bool running = false, have_status = false, installed = false, boot = false, test_install = false;
         bool stream_file_on = true;
@@ -521,8 +522,28 @@ namespace {
                                : std::string("Saved - restart the console to ") + what);
         }
 
-        /* v0.4: the mode this boot is in (the sysmodule's word), else config.ini */
-        int RunningConn() { return have_status ? ((st.reserved3 & 2) ? ConnNetwork : (st.reserved3 & 1) ? ((st.reserved3 & 8) ? 2 : 1) : 0) : set.conn; }
+        int RunningConn() { return have_status ? conn::Index(st.reserved3) : set.conn; }
+
+        std::string ConnectionState() {
+            if (selected_conn != set.conn) { return "Press A to apply"; }
+            if (test_install) { return "Test arm file active"; }
+            if (!have_status) { return "Next boot"; }
+            if (st.reserved3 & conn::Switching) { return "Switching..."; }
+            if (st.reserved3 & conn::Failed) { return "Failed - press A to retry"; }
+            if (RunningConn() != set.conn) { return (st.reserved3 & conn::Supported) ? "Press A to retry" : "Restart required"; }
+            return st.enabled ? "Applied" : "Stream off";
+        }
+
+        void ApplyConnection() {
+            Settings updated = set;
+            updated.conn = selected_conn;
+            if (!SaveSettings(updated)) { Toast("Could not save connection"); return; }
+            set.conn = selected_conn;
+            if (test_install) { Toast("Test arm file active - config.ini ignored"); return; }
+            if (!have_status || !(st.reserved3 & conn::Supported)) { Toast("Saved - restart to switch connection"); return; }
+            Toast(SftapReload() ? "Connection requested - check status below" : "Saved - reload failed, press A to retry");
+        }
+
         bool RunningWebcam() { return RunningConn() == 1 || RunningConn() == 2; }
         bool RunningHomeMenu() { return have_status ? (st.reserved3 & 16) != 0 : set.home_menu; }   /* v0.7.14 */
         bool RunningOverlays() { return have_status ? (st.reserved3 & 32) != 0 : set.overlays; }     /* v0.7.14 */
@@ -683,22 +704,18 @@ namespace {
             {
                 Page p{ "Stream", {} };
                 p.rows.push_back(Choice("Connection", [this] {
-                        std::string v = ConnNames[set.conn];
-                        if (have_status && RunningConn() != set.conn) { v += " - after a restart"; }
-                        else if (set.conn == ConnNetwork) { v += "  " + IpString(); }
+                        std::string v = ConnNames[selected_conn];
+                        if (selected_conn == ConnNetwork && have_status && RunningNetwork()) { v += "  " + IpString(); }
                         return v;
                     },
-                    [this](int d) {
-                        set.conn = (set.conn + (d > 0 ? 1 : ConnCount - 1)) % ConnCount;
-                        SavedForBoot("switch the connection");
-                    },
-                    "How the stream reaches the PC - one at a time. USB - PC viewer: the viewer app over the USB-C cable "
-                    "(handheld; sound, the lowest latency). USB - webcam (OBS): the Switch shows up as a USB camera, "
-                    "H.264 up to 1080p60, for OBS - picture only. USB - webcam (any app): an uncompressed camera the "
-                    "Windows Camera app, browsers, Discord or Zoom can open - 720p at 25 fps or 432p at 60. Network: the viewer "
-                    "app over Wi-Fi or the dock's LAN port, so you can play docked; set the viewer to Network too. A LAN adapter "
-                    "or strong 5 GHz Wi-Fi at Medium quality works best. Changes need a restart.",
-                    [this] { return (have_status && RunningConn() != set.conn) ? ui::Warn : ui::Ink; }));
+                    [this](int d) { selected_conn = (selected_conn + (d > 0 ? 1 : ConnCount - 1)) % ConnCount; },
+                    "Choose a mode, then use Apply connection below. USB and Network carry game sound. "
+                    "Webcams are video only. Use OBS for H.264 or any camera app for NV12.",
+                    [this] { return selected_conn != RunningConn() ? ui::Warn : ui::Ink; }));
+                p.rows.push_back(Action("Apply connection", [this] { return ConnectionState(); },
+                    [this](int) { ApplyConnection(); },
+                    "Ends the current stream. Stop recording first. Match USB or Network in the viewer. "
+                    "Use Network only on a trusted LAN. After a webcam change reopen the camera app."));
                 p.rows.push_back(Choice("Stream volume", [this] { return std::to_string(set.volume) + "%"; },
                     [this](int d) {
                         const unsigned previous = set.volume;
