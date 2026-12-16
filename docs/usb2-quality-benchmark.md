@@ -35,3 +35,11 @@ The Ultra and Maximum trials used different gameplay sequences. The table shows 
 The full Maximum gameplay segment sent 5,119 frames in 171.874 seconds, averaging 29.7 FPS against 29.8 presented, 32 Mbps and 47.1 ms console age. Five game presentations were skipped and the encoder reported zero errors. In-place buffer pinning failed once, so the session used the copy path. The viewer reported no fallback in 185 Maximum samples. Maximum with Balanced cleanup is the preferred combination for this setup.
 
 A 20-minute stability run, forced congestion recovery on hardware, audio continuity, reconnect and matched-scene comparisons remain unverified.
+
+## In-place capture retry experiment
+
+The Maximum report jumps from 469.888 to 628.808 seconds. It retains the game session's failure count but omits the failing call. ID 1 failures belong to the synthetic HOME surface. The two game slots used ID 5688 at offsets 0x10000 and 0x3e0000. Do not infer the game's driver error from HOME.
+
+The first frame still uses a copy. Subsequent import or mapping failures now copy the current frame and skip 3, 15, then 60 opportunities for the affected slot before retrying. Four consecutive failures disable that slot until reattachment. A success resets its backoff. Pin setup now counts toward read time, previously VIC time.
+
+For a hardware check, use Maximum with Balanced cleanup and smooth pacing off. Repeat the same camera movement at a fixed clock, visit HOME, resume, then close and relaunch the game. Check for stale frames and compare game sessions in the saved report. Look for an increasing count of in-place frames, read+flush and total console latency, and the last pin failure stage, slot, ID and error codes. A persistent failure can still require copying.

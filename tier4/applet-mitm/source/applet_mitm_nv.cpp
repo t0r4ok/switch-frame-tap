@@ -55,6 +55,7 @@
 #include "applet_mitm_slotmatch.hpp"
 #include "applet_mitm_idlework.hpp"
 #include "applet_mitm_usb_quality.hpp"
+#include "applet_mitm_inplace.hpp"
 #include "applet_mitm_gop.hpp"
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
@@ -646,7 +647,7 @@ namespace ams::mitm::applet {
         constinit u32 g_guard_nvmap_fd = 0;
         constinit u32 g_guard_next = 0x9000;      /* 0x9000..0xF000: the gap between cmd and dst */
 
-        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what, u8 is_compr = 0, u32 req = 0);
+        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what, u8 is_compr = 0, u32 req = 0, u32 *map_rc = nullptr, u32 *map_err = nullptr);
 
         bool AbsorbDeviceZero(u32 chan_fd, u32 req) {
             if (g_guard_nvmap_fd == 0 || g_vic_heap == 0 || g_guard_next >= 0x10000) { return false; }
@@ -662,7 +663,7 @@ namespace ams::mitm::applet {
             return R_SUCCEEDED(rc) && nverr == 0 && a.phys_addr_out == 0;
         }
 
-        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what, u8 is_compr, u32 req) {
+        bool MapCmdBuffer(u32 chan_fd, u32 handle, u32 *out_addr, const char *what, u8 is_compr, u32 req, u32 *map_rc, u32 *map_err) {
             MapCmdBufArgs a = {};
             a.num_handles  = 1;
             a.is_compr     = is_compr;
@@ -670,6 +671,8 @@ namespace ams::mitm::applet {
             u32 nverr = 0;
             if (req == 0) { req = NvHostIocChannelMapCmdBuf; }
             const ::Result rc = NvIoctl(chan_fd, req, std::addressof(a), sizeof(a), std::addressof(nverr));
+            if (map_rc) { *map_rc = rc; }
+            if (map_err) { *map_err = nverr; }
             /* what nullptr: quiet (v0.7.25 test: a pin every frame) */
             if (what != nullptr || R_FAILED(rc) || nverr != 0) {
                 LogLine("   MAP_CMD_BUFFER(%s handle=%u compr=%u req=0x%08x) rc=0x%x nverr=%u -> phys=0x%x",
@@ -689,6 +692,8 @@ namespace ams::mitm::applet {
                 a.handle_id_in = handle;
                 nverr = 0;
                 const ::Result rc2 = NvIoctl(chan_fd, req, std::addressof(a), sizeof(a), std::addressof(nverr));
+                if (map_rc) { *map_rc = rc2; }
+                if (map_err) { *map_err = nverr; }
                 LogLine("   MAP_CMD_BUFFER(%s) again -> phys=0x%x (rc=0x%x nverr=%u)", what != nullptr ? what : "in place", a.phys_addr_out, rc2, nverr);
                 if (R_FAILED(rc2) || nverr != 0) { return false; }
             }
@@ -3504,7 +3509,6 @@ namespace ams::mitm::applet {
             g.pix_format = vic::PIXFMT_A8B8G8R8;
             for (u32 k = 0; k < g.num_slots && k < 8; ++k) {
                 g.slot_offset[k] = k * g.buf_size;
-                g.slot_nvmap[k] = 1;
             }
             g.generation = g_applet_surface.generation + 1;
             g.armed = true;
@@ -6598,7 +6602,11 @@ namespace ams::mitm::applet {
              * FROM_ID reference past the game's exit and its relaunch hung */
             bool ip_ready = false;         /* after the first (copied) frame decided the size */
             bool ip_hold = false;          /* this frame copied anyway (a screenshot wants it) */
-            s32 ip_slot = -1;              /* the frame to convert: this slot, in place */
+            inplace::Retry ip_retry[8] = {};
+            u32 ip_handle = 0, ip_addr = 0;
+            u32 ip_last_id = 0, ip_last_rc = 0, ip_last_err = 0;
+            s32 ip_last_slot = -1;
+            const char *ip_last_stage = "";
             u32 ip_frames = 0, ip_fails = 0;
             u32 ip_logged = 0;
             NvfCtx x = {};
@@ -7127,6 +7135,7 @@ namespace ams::mitm::applet {
             }
 
             ~NvfSession() {
+                ReleasePin();   /* capture cancelled before VIC submission */
                 if (efd_open && !keep_open) {
                     if (x.enc != 0) { UnmapCmdBuffer(x.efd, x.ah); }
                     NvClose(x.efd);
@@ -7533,16 +7542,45 @@ namespace ams::mitm::applet {
                 return slot_nv[k] != 0 ? slot_nv[k] : nv_obj;
             }
 
-            /* v0.7.25 test: no copy - a 64-byte read says the game is still
-             * there, and Vic() converts the slot where it is */
+            void ReleasePin() {
+                if (!ip_handle) { return; }
+                UnmapCmdBuffer(vfd, ip_handle);
+                NvmapDropRef(nvfd, ip_handle);
+                ip_handle = ip_addr = 0;
+            }
+
+            /* Pin before skipping ReadSlot. A rejected import must copy this
+             * present, never encode the previous contents of the staging slot. */
             bool InPlace(::ams::svc::Handle dbg, u64 slot_base, s32 slot, u32 count, u64 *read_ns, u32 *sig) {
-                ip_slot = -1;
-                if (!ip_ready || ip_hold || InPlaceId(slot) == 0) { return false; }
+                const u32 id = InPlaceId(slot);
+                if (!ip_ready || ip_hold || !id || !ip_retry[slot].Try()) { return false; }
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 alignas(64) u8 probe[64];
-                if (!DbgRead(dbg, probe, slot_base, sizeof(probe))) { return false; }   /* the copy path says why */
-                ip_slot = slot;
-                last_flush_ns = 0;             /* nothing copied, nothing flushed */
+                if (!DbgRead(dbg, probe, slot_base, sizeof(probe))) { return false; }
+                struct { u32 id; u32 handle; } a = { id, 0 };
+                u32 err = 0, addr = 0;
+                u32 rc = NvIoctl(nvfd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(err));
+                const bool imported = R_SUCCEEDED(rc) && !err && a.handle;
+                const bool mapped = imported && MapCmdBuffer(vfd, a.handle, &addr, nullptr, 0, 0, &rc, &err);
+                if (!mapped || !inplace::Fits(addr, slot_off[slot], buf_bytes)) {
+                    if (mapped) { UnmapCmdBuffer(vfd, a.handle); }
+                    if (imported) { NvmapDropRef(nvfd, a.handle); }
+                    ++ip_fails;
+                    ip_retry[slot].Failed();
+                    ip_last_id = id; ip_last_slot = slot; ip_last_rc = rc; ip_last_err = err;
+                    ip_last_stage = !imported ? "FROM_ID" : !mapped ? "MAP_CMD_BUFFER" : "VIC address";
+                    LogLine("   in place: slot %d id %u %s rc=%#x nverr=%u addr=%#x, copying (failure %u/4)",
+                            slot, id, ip_last_stage, rc, err, addr, ip_retry[slot].failures);
+                    return false;
+                }
+                ip_retry[slot].Success();
+                ip_handle = a.handle;
+                ip_addr = addr + slot_off[slot];
+                if (ip_logged < 3) {
+                    ++ip_logged;
+                    LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", slot, id, addr, slot_off[slot]);
+                }
+                last_flush_ns = 0;
                 *sig = count;
                 *read_ns = armTicksToNs(armGetSystemTick()) - t0;
                 return true;
@@ -7810,45 +7848,16 @@ namespace ams::mitm::applet {
                 ON_SCOPE_EXIT { g_strip_flip = 0; g_ovl_slots = nullptr; g_ovl_nslots = 0; };
                 JobCtx vc{ vfd, cmd_handle, vsyncpt, cfg_addr, arena_vic + (cur != 0 ? cur : Lay().off_cur), slot_vic, 0, 0, 0, 0, SelfSrc };
                 vc.out_is_dst_buf = false;
-                /* v0.7.25 test: the game's buffer itself, pinned for this job */
-                u32 ip_h = 0, ip_iova = 0;
-                if (ip_slot >= 0) {
-                    const u32 id = InPlaceId(ip_slot);
-                    struct { u32 id; u32 handle; } a = { id, 0 };
-                    u32 nverr = 0;
-                    const ::Result rc = NvIoctl(nvfd, NvmapIocFromId, std::addressof(a), sizeof(a), std::addressof(nverr));
-                    if (R_SUCCEEDED(rc) && nverr == 0 && a.handle != 0) {
-                        ip_h = a.handle;
-                        MapCmdBuffer(vfd, ip_h, std::addressof(ip_iova), nullptr, 0);
-                    }
-                    const u64 at = static_cast<u64>(ip_iova) + slot_off[ip_slot];
-                    if (ip_iova != 0 && at + buf_bytes <= UINT64_C(0x100000000)) {
-                        vc.src_addr = static_cast<u32>(at);
-                        ++ip_frames;
-                        if (ip_logged < 3) {
-                            ++ip_logged;
-                            LogLine("   in place: slot %d, nvmap id %u -> VIC address %#x (+%#x)", ip_slot, id, ip_iova, slot_off[ip_slot]);
-                        }
-                    } else {
-                        /* not this time, and not again this session: the copy path
-                         * (the VIC gets our last copy for this one frame) */
-                        ++ip_fails;
-                        ip_ready = false;
-                        LogLine("   in place: slot %d, nvmap id %u: FROM_ID rc=0x%x nverr=%u, VIC address %#x - copying again", ip_slot, id, rc, nverr, ip_iova);
-                        if (ip_iova != 0) { UnmapCmdBuffer(vfd, ip_h); ip_iova = 0; }
-                        if (ip_h != 0) { NvmapDropRef(nvfd, ip_h); ip_h = 0; }
-                    }
-                }
+                if (ip_handle) { vc.src_addr = ip_addr; }
                 g_csc_override = src.bgra ? std::addressof(NvfBt709Bgra) : std::addressof(NvfBt709);
                 const bool ok = RunOneJob(stage, VicJob::BlitStrip, true, vc);
                 g_csc_override = nullptr;
                 /* the job is done (RunOneJob waited for it) - let go. A job that
                  * never finished keeps it: the buffer must not go away under it */
-                if (ip_h != 0 && ok) {
-                    if (ip_iova != 0) { UnmapCmdBuffer(vfd, ip_h); }
-                    NvmapDropRef(nvfd, ip_h);
+                if (ip_handle) {
+                    if (ok) { ++ip_frames; ReleasePin(); }
+                    else { ip_handle = ip_addr = 0; }   /* leave outstanding mapping intact */
                 }
-                ip_slot = -1;
                 return ok;
             }
 
@@ -8472,7 +8481,7 @@ namespace ams::mitm::applet {
             }
             /* v0.7.25 test: later frames converted where the game drew them */
             s.ip_ready = g_stream_inplace && !g_uvc_mode;   /* the webcams copy as before: in place is untested there */
-            if (s.ip_ready) { LogLine("   nvstream: in place - the VIC reads the game's buffers, no copy"); }
+            if (s.ip_ready) { LogLine("   nvstream: in place enabled for slots with nvmap IDs"); }
             /* v0.1.1b: any 1920x1080 surface, not only MK8's layout.
              * v0.4: a webcam sends the size its host committed to, whatever
              * the game draws - the VIC scales either way (up, too) */
@@ -9347,6 +9356,10 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(s_enc / nd / 1000), static_cast<unsigned long long>(s_copy / nd / 1000),
                     static_cast<unsigned long long>(s_usb / nd / 1000), static_cast<unsigned long long>(m_work / 1000));
             if (g_stream_inplace) { LogLine("   nvstream: in place: %u frames, %u pin failures", s.ip_frames, s.ip_fails); }
+            if (s.ip_fails) {
+                LogLine("   nvstream: last pin failure: slot %d id %u %s rc=%#x nverr=%u",
+                        s.ip_last_slot, s.ip_last_id, s.ip_last_stage, s.ip_last_rc, s.ip_last_err);
+            }
             LogLine("   nvstream: avg %llu B/frame (max %llu) -> %llu Mbps at the achieved rate; %u IDR avg %llu B, %u P avg %llu B; clock re-ensured %u time(s)",
                     static_cast<unsigned long long>(s_bytes / nd), static_cast<unsigned long long>(m_bytes),
                     static_cast<unsigned long long>(wall ? s_bytes * 8 * 1000 / wall : 0),
