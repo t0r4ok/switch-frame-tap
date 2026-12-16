@@ -782,6 +782,9 @@ static void prefs_load(void)
         int hm;
         if (sscanf(line, "stats_overlay=%d", &hm) == 1 && hm >= 0 && hm < HUD_MODES) g_hud = hm;
         if (sscanf(line, "vsync=%d", &hm) == 1) g_vsync = hm != 0;
+#ifdef _WIN32
+        if (sscanf(line, "compression_cleanup=%d", &hm) == 1 && hm >= 0 && hm <= 3) g_cleanup = hm;
+#endif
         if (sscanf(line, "smooth_pacing=%d", &hm) == 1) g_pacing = hm != 0;
         if (sscanf(line, "volume=%d", &hm) == 1 && hm >= 0 && hm <= 100) SDL_AtomicSet(&g_volume, hm);
         if (sscanf(line, "upscaler=%127s", v) == 1) up_set_by_key(v);
@@ -912,6 +915,7 @@ static void prefs_save(void)
             g_pic.bright, g_pic.contrast, g_pic.sat, g_pic.gamma10, g_pic.sharp);
     fprintf(f, "volume=%d\n", SDL_AtomicGet(&g_volume));
     fprintf(f, "fsr_sharpness=%d\n", g_fsr_sharpness);
+    fprintf(f, "compression_cleanup=%d\n", g_cleanup);
     fprintf(f, "smooth_pacing=%d\n", g_pacing);
     fprintf(f, "render_scale=%d\n", g_up_scale);
     fprintf(f, "one_file_recording=%d\n", g_rec_one_file);
@@ -2258,6 +2262,20 @@ static void act_always_on_top(SDL_Window *win, int on)
     fprintf(stderr, "\nalways on top %s\n", g_always_on_top ? "on" : "off");
 }
 
+#ifdef _WIN32
+static void act_cleanup(SDL_Renderer *ren, int level)
+{
+    char msg[100];
+    g_cleanup = level;
+    prefs_save();
+    if (up_needs_swap(ren)) g_ren_swap = 1;
+    snprintf(msg, sizeof(msg), "Compression cleanup: %s%s", cleanup_names[level],
+             level && g_upscaler == UP_RTX ? " (inactive with RTX VSR)" : "");
+    hud_toast(msg);
+    fprintf(stderr, "\n%s\n", msg);
+}
+#endif
+
 static void act_upscaler(SDL_Renderer *ren, int mode)   /* -1 = the next one */
 {
     char t[112];
@@ -2732,6 +2750,9 @@ static void app_events(SDL_Window *win, SDL_Renderer *ren, SDL_Texture *tex)
         else if (key == SDLK_b) { act_chromeless(win, !g_chromeless); if (g_menu) menu_draw(ren); }
         else if (key == SDLK_u) { act_upscaler(ren, -1); if (g_menu) menu_draw(ren); }
         else if (key == SDLK_y) { act_render_scale(); }
+#ifdef _WIN32
+        else if (key == SDLK_F8) { act_cleanup(ren, (g_cleanup + 1) % 4); }
+#endif
 #ifdef __APPLE__
         else if (key == SDLK_F9) {
             g_fsr_sharpness = g_fsr_sharpness < 40 ? 40 : g_fsr_sharpness < 70 ? 70 : g_fsr_sharpness < 100 ? 100 : 40;
@@ -2921,6 +2942,15 @@ static int app_wait_device(libusb_context *ctx, SDL_Window *win, SDL_Renderer *r
                 if (said != 1) fprintf(stderr, "usb: the Switch is present but cannot be opened (%s)\n", libusb_error_name(err));
                 app_title_cannot_open(win, err);
                 said = 1;
+#ifdef _WIN32
+            } else if (drv_missing()) {
+                if (said != 3) {
+                    fprintf(stderr, "usb: Windows sees Switch Frame Tap (1209:5f1e) without a driver (Code 28), missing from libusb\n");
+                    SDL_SetWindowTitle(win, "Switch Frame Tap - install the USB driver (Windows Code 28)");
+                }
+                g_menu_state = MENU_NODRIVER;
+                said = 3;
+#endif
             } else if (conflict_on_bus(ctx, other, sizeof(other))) {
                 snprintf(g_menu_other, sizeof(g_menu_other), "%s", other);
                 if (said != 2) {
@@ -2963,6 +2993,7 @@ static SDL_mutex *g_fm = NULL;
 static SDL_cond *g_f_put = NULL;
 static volatile int g_dec_stop = 0;
 static Uint64 g_t_rx[256];           /* header arrival per frame number */
+static unsigned g_qp_pts[256], g_quality_pts[256];
 static double g_age_ms[256];         /* the console's own age of that frame */
 static uint32_t g_crop_wh[256];      /* v0.7.16: its dynamic-resolution crop (w << 16 | h), 0: all of it */
 static uint8_t g_crop_mid[256];      /* v0.7.16: that crop sits in the middle */
@@ -3015,6 +3046,8 @@ static int decoder_main(void *arg)
         if (a->es) fwrite(payload, 1, hdr.length, a->es);
         rec_video(&hdr, payload, t_hdr);
         if (hdr.flags & SFT_FLAG_KEY) s_keyframes++;
+        g_qp_pts[hdr.kind & 255] = hdr.flags & 512u ? hdr.flags >> 10 : 0;
+        g_quality_pts[hdr.kind & 255] = (hdr.flags & (512u | SFT_FLAG_CROP)) == 512u ? hdr.block_h_log2 : 0;
         g_t_rx[hdr.kind & 255] = t_hdr;
         g_age_ms[hdr.kind & 255] = (hdr.stride != 0 && hdr.stride < 10000000u) ? hdr.stride / 1000.0 : -1.0;
         g_crop_wh[hdr.kind & 255] = (hdr.flags & SFT_FLAG_CROP) ? hdr.block_h_log2 : 0;
@@ -3170,6 +3203,8 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     long shown = 0, skipped = 0, stale = 0;
     double lat_sum = 0, lat_max = 0, age_sum = 0, age_max = 0; long lat_n = 0, age_n = 0;
     /* this second's window */
+    double fence_sum = 0;
+    unsigned fence_n = 0, last_qp = 0, quality_word = 0;
     long w_shown = 0, w_skipped = 0, w_dec0 = 0, w_lat_n = 0, w_age_n = 0; double w_bytes0 = 0, w_lat = 0, w_age = 0, w_gap = 0, w_draw = 0, w_dec_ms0 = 0;
     int w_qmax_seen = 0;
     long w_a_bytes0 = 0;
@@ -3326,6 +3361,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             SDL_RenderClear(ren);
             frame_crop(show, W, H);
             /* Custom pan/zoom/stretch needs output-space blit; skip GPU upscaler then. */
+            g_cleanup_active = 0;
             if (!view_is_default() || !up_draw(ren, pd, pl, (int)W, (int)H, g_upscaler, nv12))   /* v0.7.11: U */
                 view_video_copy(ren, tex, g_paint_crop.w ? &g_paint_crop : NULL);
             }
@@ -3362,6 +3398,9 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
             const int k = (int)(show->pts & 255);
             const double l = (double)(now - g_t_rx[k]) * 1000.0 / (double)freq;
             if (l >= 0 && l < 5000) { lat_sum += l; lat_n++; w_lat += l; w_lat_n++; if (l > lat_max) lat_max = l; }
+            last_qp = g_qp_pts[k];
+            quality_word = g_quality_pts[k];
+            if (quality_word) { fence_sum += (quality_word & 0xfffff) / 1000.0; ++fence_n; }
             if (g_age_ms[k] >= 0) { age_sum += g_age_ms[k]; age_n++; w_age += g_age_ms[k]; w_age_n++; if (g_age_ms[k] > age_max) age_max = g_age_ms[k]; }
             {
                 const double gap = t_prev_show ? (double)(now - t_prev_show) * 1000.0 / (double)freq : 0.0;
@@ -3400,6 +3439,16 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                     hs.a_kbs = a_kbs; hs.a_q = a_q; hs.skipped = w_skipped; hs.lost = s_lost; hs.keyframes = s_keyframes;
                     hs.underruns = g_a_underruns; hs.resyncs = g_a_resyncs; hs.sessions = s_sessions; hs.packets = s_packets;
                     hs.qmax = w_qmax_seen; hs.w = (int)W; hs.h = (int)H;
+                    hs.qp = last_qp;
+                    hs.target = (quality_word >> 20) & 63;
+                    hs.fallback = quality_word >> 26;
+                    hs.fence = fence_n ? fence_sum / fence_n : -1;
+                    if (last_qp || g_cleanup) {
+                        fprintf(stderr, "quality: target I %u, frame QP %u, fallback +%u, GPU fence %.2f ms, cleanup %s, colour pass %.3f ms\n",
+                                hs.target, hs.qp, hs.fallback, hs.fence, cleanup_names[g_cleanup_active],
+                                g_cleanup_active || g_up.active ? g_colour_ms : -1.0);
+                    }
+                    fence_n = last_qp = quality_word = 0; fence_sum = 0;
                     hud_second(&hs);
                 }
                 /* v0.7.13: upscaling this GPU cannot keep up with (FSR to a 4K
@@ -3559,6 +3608,12 @@ static int run_check(const char *net_host)
                 wrong++;
             }
         }
+#ifdef _WIN32
+        if (!sft && drv_missing()) {
+            printf("usb: Windows sees Switch Frame Tap (1209:5f1e) without a driver (Code 28). Use Install the USB driver in the viewer.\n");
+            sft++;
+        }
+#endif
         if (!sft && !wrong) printf("usb: no Switch Frame Tap device (is the console on USB mode and the cable in?)\n");
         if (list) libusb_free_device_list(list, 1);
         libusb_exit(ctx);

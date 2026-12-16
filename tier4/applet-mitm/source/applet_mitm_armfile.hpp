@@ -73,7 +73,7 @@ namespace ams::mitm::applet::armfile {
      * it into the same flag tokens the arm file uses, so everything after
      * this point is shared with test runs:
      *
-     *   quality           = high | medium | low     -> nvqp=20 | 24 | 28
+     *   quality           = high | medium | low | ultra | maximum (USB adaptive presets)
      *   qp                = 10..40                   (advanced; beats quality)
      *   keyframe_interval = frames between IDRs      -> nvgop= (default 60)
      *   usb_keyframe_interval = 0..250               -> usbgop= (live over USB: an IDR every N
@@ -166,11 +166,14 @@ namespace ams::mitm::applet::armfile {
         unsigned shotkey = 0;
         bool cap720 = false, anyfw = false, shot = false, audio = true, uvc = false, uvcraw = false, nvab = false, net = false, nohb = false, nodethome = false, shotalbum = false, screenoff = false, earlyoff = false, earlyab = false, midoff = false, midon = false, midab = false, homemenu = false, overlays = false, hbdocked = false, vinput = false, scale1080 = false, memboost = false, anycore = false;
         char v[32];
+        unsigned adaptive = 0;
         if (IniValue(ini, n, "quality", v, sizeof(v))) {
-            if (std::strcmp(v, "medium") == 0) { qp = 24; }
+            if (std::strcmp(v, "ultra") == 0) { adaptive = 16; }
+            else if (std::strcmp(v, "maximum") == 0) { adaptive = 14; }
+            else if (std::strcmp(v, "medium") == 0) { qp = 24; }
             else if (std::strcmp(v, "low") == 0) { qp = 28; }
         }
-        if (IniValue(ini, n, "qp", v, sizeof(v)) && ParseUnsigned(v, &u) && u >= 10 && u <= 40) { qp = u; }
+        if (IniValue(ini, n, "qp", v, sizeof(v)) && ParseUnsigned(v, &u) && u >= 10 && u <= 40) { qp = u; adaptive = 0; }
         if (IniValue(ini, n, "keyframe_interval", v, sizeof(v)) && ParseUnsigned(v, &u) && u >= 1 && u <= 250) { gop = u; }
         int usbgop = -1;               /* not set: the module's default (applet_mitm_gop.hpp) */
         if (IniValue(ini, n, "usb_keyframe_interval", v, sizeof(v)) && ParseUnsigned(v, &u) && u <= 250) { usbgop = static_cast<int>(u); }
@@ -231,8 +234,9 @@ namespace ams::mitm::applet::armfile {
         char volbuf[24] = "";
         if (volume != 100) { std::snprintf(volbuf, sizeof(volbuf), " streamvol=%u", volume); }
         /* one transport: "usb" (the viewer or, with uvc, the webcam) or "net" */
-        const int w = std::snprintf(out, cap, "vic exec dbg %s live nvqp=%u nvgop=%u wait=%u%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
-                                    net ? "net" : "usb", qp, gop, wait, cap720 ? " cap720" : "", anyfw ? " anyfw" : "", shotbuf, audio ? " audio" : "",
+        if (net || uvc || uvcraw || nvab) { adaptive = 0; }
+        const int w = std::snprintf(out, cap, "vic exec dbg %s live nvqp=%u%s nvgop=%u wait=%u%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s",
+                                    net ? "net" : "usb", adaptive ? adaptive : qp, adaptive ? " usbquality" : "", gop, wait, cap720 ? " cap720" : "", anyfw ? " anyfw" : "", shotbuf, audio ? " audio" : "",
                                     uvc ? " uvc" : "", uvcraw ? " uvcraw" : "", nvab ? " nvab" : "", nohb ? " nohb" : "",
                                     nodethome ? " nodethome" : "", screenoff ? " screenoff" : "",
                                     earlyoff ? " earlyoff" : "", earlyab ? " earlyab" : "", midoff ? " midoff" : midon ? " midon" : midab ? " midab" : "", homemenu ? " homemenu" : "", overlays ? " overlays" : "",

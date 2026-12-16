@@ -716,6 +716,7 @@ namespace ams {
 
         /* the per-session settings, from the (re)loaded tokens */
         void ApplySessionSettings() {
+            mitm::applet::g_usb_quality = mitm::applet::armfile::Contains(g_arm_buf, g_arm_len, "usbquality");
             mitm::applet::g_nvstream_qp   = mitm::applet::armfile::Number(g_arm_buf, g_arm_len, "nvqp", 20);
             mitm::applet::g_nvstream_gop  = mitm::applet::armfile::Number(g_arm_buf, g_arm_len, "nvgop", 0);
             mitm::applet::g_cap720_armed  = mitm::applet::armfile::Contains(g_arm_buf, g_arm_len, "cap720");
@@ -1193,7 +1194,7 @@ namespace ams {
         /* M76: this line used to print jpg=off before jpg was parsed, and
          * called every build a "read-only observer". The flag dump below is
          * the record of what this boot armed. */
-        mitm::applet::LogLine("applet-mitm v0.7.26: up (grc IPC interceptor %s), built against Atmosphere %d.%d.%d",
+        mitm::applet::LogLine("applet-mitm v0.7.26-usb2-q1: up (grc IPC interceptor %s), built against Atmosphere %d.%d.%d",
                               mitm::applet::g_grc_armed ? "ARMED" : "off",
                               ATMOSPHERE_RELEASE_VERSION_MAJOR, ATMOSPHERE_RELEASE_VERSION_MINOR, ATMOSPHERE_RELEASE_VERSION_MICRO);
         {
@@ -1237,6 +1238,7 @@ namespace ams {
         mitm::applet::g_nvframe_n     = ArmFileNumber("nvframe", 120);
         mitm::applet::g_nvstream_armed = ArmFileContains("nvstream");
         mitm::applet::g_nvstream_n    = ArmFileNumber("nvstream", 3600);
+        mitm::applet::g_usb_quality = ArmFileContains("usbquality");
         mitm::applet::g_nvstream_qp   = ArmFileNumber("nvqp", 20);
         mitm::applet::g_nvstream_gop  = ArmFileNumber("nvgop", 0);
         mitm::applet::g_nvab_armed    = ArmFileContains("nvab");

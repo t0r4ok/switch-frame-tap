@@ -117,6 +117,7 @@ namespace ams::mitm::applet {
     extern bool g_nvframe_armed;  /* M82: real game frames -> VIC NV12 -> NVENC */
     extern u32  g_nvframe_n;
     extern bool g_nvstream_armed; /* M83: game -> VIC -> NVENC H.264 -> USB */
+    extern bool g_usb_quality;
     extern u32  g_nvstream_n, g_nvstream_qp;
     extern u32  g_nvstream_gop;   /* M85: 0 = IDR-only; N = an IDR every N frames, P frames between */
     /* v0.6 bitrate tuning: "nvab" cycles the P-frame encoder settings through

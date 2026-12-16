@@ -238,7 +238,7 @@ namespace ams::mitm::applet {
         g.height = SlotH;
         g.stride_px = SlotW;
         g.block_h_log2 = 4;
-        for (u32 k = 0; k < NumSlots; ++k) { g.slot_offset[k] = k * SlotBytes; g.slot_nvmap[k] = 1; }
+        for (u32 k = 0; k < NumSlots; ++k) { g.slot_offset[k] = k * SlotBytes; }
         g.num_slots = NumSlots;
         g.buf_size = SlotBytes;
         g.color_format = 0x100532120ull;   /* A8B8G8R8 */

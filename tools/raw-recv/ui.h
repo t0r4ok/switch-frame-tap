@@ -56,7 +56,7 @@ static void ui_page(int page);
 
 enum { H_NONE, H_SETTINGS, H_CLOSE, H_BACKDROP, H_CONN, H_IP, H_FULL, H_VSYNC, H_PACING, H_ASPECT, H_ORIENT, H_ORIENTBTN,
        H_ORIENTCYCLE, H_CHROMELESS, H_UPS, H_HUD, H_HWDEC,
-       H_PIC, H_PIC_RESET, H_SOUND, H_VOLUME, H_REC, H_PANEL, H_FSR_SHARP, H_SUPPORT, H_SCROLL,
+       H_PIC, H_PIC_RESET, H_SOUND, H_VOLUME, H_REC, H_PANEL, H_CLEANUP, H_FSR_SHARP, H_SUPPORT, H_SCROLL,
        H_WIN_MIN, H_WIN_MAX, H_WIN_CLOSE, H_UPD, H_UPD_BETA, H_UPD_AUTO, H_PIN, H_REC1, H_PAD, H_PADKB,
        H_PADMENU, H_PADBACK, H_PADMOUSE, H_PADTAB, H_PADBIND, H_PADMBTN, H_PADMODE, H_PADINV, H_PADSL, H_PADCHANGE,
        H_PADSWAP, H_PADRESET, H_DOCK, H_DRIVER, H_REPORT, H_HELP, H_RECDIR, H_SETCAT };
@@ -801,6 +801,14 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
             static const char *const ups[] = { "Off", "FSR 1", "NIS", "RTX VSR" };
             ui_seg(ren, xri, 0, y + ui_d(48), ups, UP_COUNT, g_upscaler, H_UPS, 13, cwi);
             y += h_ups + gap_y;
+#ifdef _WIN32
+            ui_row(H_CLEANUP, 0, y, h_ups);
+            if (ui_focused(H_CLEANUP, 0)) ui_rrect(ren, cxi - ui_d(12), y - 2, cwi + ui_d(24), h_ups + 4, ui_d(10), UI_SURF2);
+            text_draw(ren, "Compression cleanup", (int)cxi, (int)(y + ui_d(2)), ui_px(17), 0, UI_INK, 0);
+            ui_text_fit(ren, g_upscaler == UP_RTX ? "Inactive with RTX VSR" : "F8 cycles levels before sharpening", (int)cxi, (int)(y + ui_d(24)), ui_px(13), 0, UI_DIM, 0, (int)cwi);
+            ui_seg(ren, xri, 0, y + ui_d(48), cleanup_names, 4, g_cleanup, H_CLEANUP, 13, cwi);
+            y += h_ups + gap_y;
+#endif
 #ifdef __APPLE__
             if (g_upscaler == UP_FSR) {
                 const float sh = ui_d(52), ty = y + ui_d(34);
@@ -1773,6 +1781,9 @@ static void ui_change(SDL_Window *win, SDL_Renderer *ren, int id, int arg, int d
     case H_PADCHANGE: if (d == 0) pad_cycle(); break;
     case H_PADSWAP: if (d == 0) pui_swap(); break;
     case H_PADRESET: if (d == 0) act_pad_defaults(arg); break;
+#ifdef _WIN32
+    case H_CLEANUP: act_cleanup(ren, (g_cleanup + (d < 0 ? 3 : 1)) % 4); break;
+#endif
     case H_UPS: act_upscaler(ren, d < 0 ? (g_upscaler + UP_COUNT - 1) % UP_COUNT : (g_upscaler + 1) % UP_COUNT); break;
     case H_HUD: act_hud(d < 0 ? (g_hud + HUD_MODES - 1) % HUD_MODES : (g_hud + 1) % HUD_MODES); break;
     case H_FSR_SHARP:
@@ -1929,6 +1940,9 @@ static int ui_event(SDL_Window *win, SDL_Renderer *ren, const SDL_Event *e)
             case H_PADKB: act_pad_kbd(!g_pad_kbd); break;
             case H_CHROMELESS: act_chromeless(win, h->arg); break;
             case H_HWDEC: act_hwdec(h->arg); break;
+#ifdef _WIN32
+            case H_CLEANUP: act_cleanup(ren, h->arg); break;
+#endif
             case H_UPS: act_upscaler(ren, h->arg); break;
             case H_HUD: act_hud(h->arg); break;
             case H_PIC: g_ui_drag = H_PIC; g_ui_drag_arg = h->arg; ui_slide(g_ui_mx); prefs_mark_dirty(); break;
