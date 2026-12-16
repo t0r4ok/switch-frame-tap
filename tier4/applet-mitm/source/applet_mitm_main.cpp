@@ -23,6 +23,7 @@
 #include "applet_mitm_nvdrv.hpp"
 #include "applet_mitm_nvjpg.hpp"
 #include "applet_mitm_armfile.hpp"
+#include "live_connection.hpp"
 #include "applet_mitm_gop.hpp"
 #include "applet_mitm_clk.hpp"
 #include "applet_mitm_control.hpp"
@@ -837,6 +838,14 @@ namespace ams {
         alignas(0x1000) constinit u8 g_usb_ep_in_buf[0x1000]  = {};
         alignas(0x1000) constinit u8 g_usb_ep_out_buf[0x1000] = {};
         constinit bool g_usb_armed = false;
+        namespace conn = sft::connection;
+        constinit std::atomic<unsigned> g_requested{conn::Usb}, g_published{conn::Usb};
+        constinit std::atomic<bool> g_retry{false};
+        // Boot thread until StartVicWorker, then exclusively the VIC worker.
+        constinit bool g_usb_open = false, g_net_open = false;
+        unsigned ConfiguredConnection() {
+            return conn::FromTokens(ArmFileContains("net"), ArmFileContains("uvc"), ArmFileContains("uvcraw"));
+        }
 
         /* M57: the endpoint handles have to outlive TryUsbEnumerate. Until now
          * they were locals inside it and were discarded the moment it returned,
@@ -850,14 +859,14 @@ namespace ams {
         constexpr size_t UsbChunk     = 0x40000;
         constexpr u64    UsbTimeoutNs = UINT64_C(5000000000);
 
-        void TryUsbEnumerate() {
+        void TryUsbEnumerate(bool wait_for_host = true) {
             if (!g_usb_armed) {
                 mitm::applet::LogLine("   usb: not armed (add \"usb\" to the arm file)");
                 return;
             }
             /* v0.4: webcam mode describes a UVC camera instead */
             if (mitm::applet::g_uvc_mode) {
-                static_cast<void>(mitm::applet::UvcSetupDevice());
+                g_usb_open = mitm::applet::UvcSetupDevice();
                 return;
             }
             mitm::applet::LogLine("---- USB device enumeration (usb:ds) ----");
@@ -869,6 +878,13 @@ namespace ams {
                                   R_SUCCEEDED(rc) ? "" : "<- could not acquire usb:ds");
             if (R_FAILED(rc)) { return; }
 
+            ON_SCOPE_EXIT {
+                if (!g_usb_open) {
+                    usbDsExit();
+                    g_usb_iface = nullptr;
+                    g_usb_ep_in = g_usb_ep_out = nullptr;
+                }
+            };
             u8 iMan = 0, iProd = 0, iSer = 0;
             static const u16 langs[1] = { 0x0409 };
             rc = usbDsAddUsbLanguageStringDescriptor(nullptr, langs, 1);
@@ -1037,6 +1053,9 @@ namespace ams {
                 mitm::applet::LogLine("   usbDsEnable failed - device will not appear on the bus");
                 return;
             }
+
+            g_usb_open = true;
+            if (!wait_for_host) { return; } // never wait ten seconds for a cable on a live change
 
             /* M53: usbDsEnable returning 0x0 only means OUR side configured itself.
              * It says nothing about whether the HOST enumerated us - M52 logged
@@ -1222,6 +1241,8 @@ namespace ams {
         mitm::applet::g_uvc_mode    = ArmFileContains("uvc");
         mitm::applet::g_uvc_raw     = mitm::applet::g_uvc_mode && ArmFileContains("uvcraw");   /* v0.7.7: webcam-any */
         mitm::applet::g_net_armed   = ArmFileContains("net");
+        g_requested = ConfiguredConnection();
+        g_published = g_requested.load();
         mitm::applet::g_bench_armed   = ArmFileContains("bench");
         mitm::applet::g_nvenc_armed   = ArmFileContains("nvenc");
         mitm::applet::g_nvjpg_armed   = ArmFileContains("jpg");
@@ -1327,7 +1348,7 @@ namespace ams {
              mitm::applet::g_nvp_armed) && !mitm::applet::g_vic_execute) {
             mitm::applet::LogLine("csc/nvframe/nvstream/nvp armed without exec: the VIC buffers are never mapped, so they will NOT run");
         }
-        if (mitm::applet::g_nvstream_armed && !g_usb_armed) {
+        if (mitm::applet::g_nvstream_armed && !g_usb_armed && !mitm::applet::g_net_armed) {
             mitm::applet::LogLine("nvstream armed without usb: the USB device is never brought up, so it will NOT stream");
         }
         mitm::applet::LogLine("arm file (sdmc:/applet-mitm.armed): vic=%s exec=%s",
@@ -1350,9 +1371,10 @@ namespace ams {
         /* v0.7.11: with streaming switched off, the USB port is left to other
          * apps (masagrator) - taken when it is switched on (UsbFollowStreamSwitch) */
         if (mitm::applet::g_stream_enabled.load(std::memory_order_relaxed)) {
-            TryUsbEnumerate();
-        } else {
-            mitm::applet::NoteUsbLeftAlone();
+            if (g_usb_armed) {
+                TryUsbEnumerate();
+                if (!g_usb_open) { g_published.fetch_or(conn::Failed); }
+            }
         }
 
         mitm::applet::LogLine("probe fires at t=%u s; frame dump to SD: %s",
@@ -1377,8 +1399,11 @@ namespace ams {
         mitm::applet::StartAudio();
         mitm::applet::SoundProbeStart();   /* v0.7.14 research: off without probe-sound.txt */
         mitm::applet::OvlProbeStart();     /* v0.7.14 research: off without probe-ovl.txt */
-        mitm::applet::StartUsbOutReader();   /* v0.7.20: the viewer's messages over USB (not with net or webcam) */
-        mitm::applet::StartNet();         /* v0.7: only with "net"; waits for the console to be online */       /* idle, and grc:d untouched, until audio is on */
+        if (g_usb_open) { mitm::applet::StartUsbOutReader(); }
+        if (mitm::applet::g_net_armed && mitm::applet::g_stream_enabled.load()) {
+            g_net_open = mitm::applet::StartNet();
+            if (!g_net_open) { g_published.fetch_or(conn::Failed); }
+        }
         mitm::applet::StartVicWorker();
         mitm::applet::StartAppletWatch();   /* v0.7.10: an applet starting while we stream */
         /* M76: its own thread, so an mm:u or clkrst call that blocks can never
@@ -1490,6 +1515,8 @@ namespace ams::mitm::applet {
         ::ams::g_arm_loaded = false;
         ::ams::LoadArm();
         ::ams::ApplySessionSettings();
+        ::ams::g_requested = ::ams::ConfiguredConnection();
+        ::ams::g_retry = true;
         LogLine("sftap: config reloaded -> %.*s", static_cast<int>(::ams::g_arm_len), ::ams::g_arm_buf);
         g_reconfig_request.store(true, std::memory_order_relaxed);
     }
@@ -1604,42 +1631,79 @@ namespace ams::mitm::applet {
         return true;
     }
 
-    namespace {
-        constinit bool g_usb_released = false;
+    unsigned ConnectionStatus() {
+        namespace c = sft::connection;
+        unsigned bits = ::ams::g_published.load();
+        if (g_release_mode) { bits |= c::Supported; }
+        if ((bits & c::Mask) != ::ams::g_requested.load()) { bits |= c::Switching; }
+        if (NetFailed()) { bits |= c::Failed; }
+        return bits;
     }
 
-    void NoteUsbLeftAlone() {
-        g_usb_released = true;
-        LogLine("usb: streaming is off - the USB port is left to other apps until it is switched on");
+    bool ConnectionChanging() {
+        return (ConnectionStatus() & sft::connection::Switching) != 0;
     }
 
-    /* v0.7.11 (masagrator): streaming off = usb:ds given up, so other USB apps
-     * (installers, MTP) can use the port; on = enumerated again. Only ever
-     * called on the VIC worker thread, the one thread that sends over USB, and
-     * never during a stream session. Webcam mode keeps its camera. */
+    // Only the VIC worker changes endpoints, between sessions, after all
+    // outstanding video/audio writes. IPC never closes another thread's handles.
     void UsbFollowStreamSwitch() {
-        if (!::ams::g_usb_armed || g_uvc_mode) { return; }
-        const bool on = g_stream_enabled.load(std::memory_order_relaxed);
-        if (!on && !g_usb_released && ::ams::g_usb_ep_in != nullptr) {
-            static_cast<void>(usbDsEndpoint_Cancel(::ams::g_usb_ep_in));
-            UsbOutPark();   /* v0.7.20: the OUT reader's buffer back first */
-            if (::ams::g_usb_ep_out != nullptr) { static_cast<void>(usbDsEndpoint_Cancel(::ams::g_usb_ep_out)); }
-            usbDsExit();
-            ::ams::g_usb_iface = nullptr;
-            ::ams::g_usb_ep_in = nullptr;
-            ::ams::g_usb_ep_out = nullptr;
-            g_usb_released = true;
-            LogLine("usb: streaming switched off - USB port released for other apps");
-        } else if (on && g_usb_released) {
-            g_usb_released = false;
-            LogLine("usb: streaming switched on - taking the USB port again");
+        namespace c = sft::connection;
+        const bool on = g_stream_enabled.load();
+        const unsigned target = g_requested.load();
+        const unsigned state = g_published.load() | (NetFailed() ? c::Failed : 0u);
+        const unsigned old = state & c::Mask;
+        const auto step = c::Next(state, target, on, g_usb_open || g_net_open, g_retry.exchange(false));
+        if (step == c::Step::Keep) { return; }
+        if (step == c::Step::Drain) {
+            if (g_net_open || g_usb_open) {
+                g_published = old | c::Switching;
+                if (g_net_open && !StopNet()) { return; }
+                if (g_usb_open) {
+                    if (g_uvc_mode) {
+                        if (!UvcStopDevice()) { return; }
+                    } else {
+                        if (!UsbOutPark()) { return; }
+                        usbDsExit();
+                        g_usb_iface = nullptr;
+                        g_usb_ep_in = g_usb_ep_out = nullptr;
+                    }
+                }
+                g_net_open = g_usb_open = false;
+                VPadRelease("connection stopped");
+                ViewerLockSize(false);
+                g_viewer_crop = false;
+                g_viewer_can_ask = false;
+                g_viewer_key_request = false;
+                UsbByeStop();
+                g_report_want = false;
+                g_report_on = false;
+                g_report_seq = 0;
+            }
+            // A newer selection is checked again before opening a transport.
+            if (g_release_mode) {
+                g_net_armed = target == c::Network;
+                g_usb_armed = !g_net_armed;
+                g_uvc_mode = target == c::Webcam || target == c::Raw;
+                g_uvc_raw = target == c::Raw;
+            }
+            g_published = target;
+        }
+        if (!on || !g_stream_enabled.load() || g_requested.load() != target) { return; }
+        LogLine("connection: opening %s", c::Keys[c::Index(target)]);
+        if (g_net_armed && !g_net_open) {
+            g_net_open = StartNet();
+            if (!g_net_open) { g_published.fetch_or(c::Failed); }
+        }
+        if (g_usb_armed && !g_usb_open) {
             SmUse sm_usb;
-            ::ams::TryUsbEnumerate();
-            UsbOutUnpark();
+            TryUsbEnumerate(false);
+            if (g_usb_open) { StartUsbOutReader(); }
+            else { g_published.fetch_or(c::Failed); }
         }
     }
 
     bool UsbViewerPresent(u32 timeout_ms) {
+        if (ConnectionChanging() || !g_stream_enabled.load()) { return false; }
         /* v0.7: a viewer connected over the network counts, and goes first */
         if (NetClientPresent()) {
             /* v0.7.17: the status goes over the network too, about once a
@@ -1713,7 +1777,7 @@ namespace ams::mitm::applet {
     }
 
     bool UsbReady() {
-        if (::ams::g_usb_ep_in == nullptr && !g_uvc_mode) { return false; }
+        if (!::ams::g_usb_open) { return false; }
         UsbState st = UsbState_Detached;
         if (R_FAILED(usbDsGetState(std::addressof(st)))) { return false; }
         return st == UsbState_Configured;
@@ -1792,8 +1856,7 @@ namespace ams::mitm::applet {
      * nothing posted. */
     namespace {
         constinit std::atomic<bool> g_out_bye{false};
-        constinit std::atomic<bool> g_out_park{false};
-        constinit std::atomic<bool> g_out_parked{true};
+        constinit sft::connection::Gate g_out_gate;
         constinit bool g_out_started = false;
         alignas(os::ThreadStackAlignment) constinit u8 g_out_stack[8_KB];
         constinit os::ThreadType g_out_thread;
@@ -1833,10 +1896,10 @@ namespace ams::mitm::applet {
             UsbDsEndpoint *ep = nullptr;     /* the endpoint our buffer is posted on */
             u32 urb = 0, fails = 0, idle = 0;
             for (;;) {
-                VPadTick();
+                if (g_out_gate.Active()) { VPadTick(); }
                 /* usbDsGetState only while nothing is posted, and once a
                  * second of silence: a pulled cable leaves the buffer waiting */
-                const bool ready = !g_out_park.load() && ::ams::g_usb_ep_out != nullptr &&
+                const bool ready = g_out_gate.Active() && ::ams::g_usb_ep_out != nullptr &&
                                    ((ep != nullptr && idle < 10) || UsbReady());
                 if (!ready) {
                     if (ep != nullptr) {
@@ -1845,13 +1908,12 @@ namespace ams::mitm::applet {
                         eventClear(std::addressof(ep->CompletionEvent));
                         ep = nullptr;
                     }
-                    g_out_parked.store(true);
+                    idle = fails = 0;
+                    g_out_gate.Park();
                     os::SleepThread(TimeSpan::FromMilliSeconds(250));   /* no cable: a usbDsGetState 4 times a second */
                     continue;
                 }
                 if (idle >= 10) { idle = 0; }
-                g_out_parked.store(false);
-                if (g_out_park.load()) { continue; }   /* parked between the two: give it up first */
                 if (ep == nullptr) {
                     UsbDsEndpoint *const e = ::ams::g_usb_ep_out;
                     eventClear(std::addressof(e->CompletionEvent));
@@ -1882,7 +1944,8 @@ namespace ams::mitm::applet {
     }
 
     void StartUsbOutReader() {
-        if (!::ams::g_usb_armed || g_uvc_mode || g_out_started) { return; }
+        if (!::ams::g_usb_armed || g_uvc_mode) { return; }
+        if (g_out_started) { g_out_gate.Start(); return; }
         if (R_FAILED(os::CreateThread(std::addressof(g_out_thread), UsbOutThread, nullptr, g_out_stack, sizeof(g_out_stack),
                                       mitm::applet::ThreadBasePriority()))) {
             LogLine("usb: no thread for the viewer's messages - goodbyes and requests are not read this boot");
@@ -1892,17 +1955,11 @@ namespace ams::mitm::applet {
         os::StartThread(std::addressof(g_out_thread));
         NoteThread(std::addressof(g_out_thread));
         g_out_started = true;
+        g_out_gate.Start();
     }
 
     /* before usb:ds goes: our buffer taken back (the thread cancels it) */
-    void UsbOutPark() {
-        g_out_park.store(true);
-        if (!g_out_started) { return; }
-        for (int i = 0; i < 50 && !g_out_parked.load(); ++i) { os::SleepThread(TimeSpan::FromMilliSeconds(10)); }
-        if (!g_out_parked.load()) { LogLine("usb: the OUT reader did not give its buffer back in 500 ms"); }
-    }
-
-    void UsbOutUnpark() { g_out_park.store(false); }
+    bool UsbOutPark() { return g_out_gate.Stop(); }
 
     bool UsbViewerSaidBye() {
         if (g_tx_net.load(std::memory_order_relaxed) || g_uvc_mode) { return false; }

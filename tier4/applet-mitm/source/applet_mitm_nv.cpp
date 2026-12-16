@@ -3700,6 +3700,7 @@ namespace ams::mitm::applet {
             u64 t_gen = now;
             for (;;) {
                 os::SleepThread(TimeSpan::FromMilliSeconds(100));
+                if (ConnectionChanging()) { return; }
                 ViewerKeepAlive();   /* v0.7.17: the viewer hears from us meanwhile */
                 const u64 t = armTicksToNs(armGetSystemTick());
                 if (g_app_pid.load(std::memory_order_relaxed) != pid) { return; }   /* the game went away */
@@ -4104,6 +4105,7 @@ namespace ams::mitm::applet {
                  * viewer stood still when a game was quit (ovl3d) */
                 else if (end == StreamEnd::GameGone && g_ui_stream_armed) { os::SleepThread(TimeSpan::FromMilliSeconds(300)); }
                 else if (end != StreamEnd::Reconfigure && end != StreamEnd::Disabled && end != StreamEnd::Regrow) { os::SleepThread(TimeSpan::FromSeconds(1)); }
+                else if (end == StreamEnd::Reconfigure && ConnectionChanging()) { continue; }
                 else if (end == StreamEnd::Reconfigure && g_size_restart_gen != ~0u && g_size_restart_gen == g_game_surface.generation) {
                     /* v0.7.24 (#114, #98): only the picture size changed, in the
                      * same buffers - nothing to settle; the 1.3 s wait below was
@@ -8337,7 +8339,7 @@ namespace ams::mitm::applet {
             for (u32 i = 0; ; ++i) {
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 if (!g_stream_enabled.load(std::memory_order_relaxed)) { why = "turned off from the overlay"; end = StreamEnd::Disabled; break; }
-                if (g_reconfig_request.exchange(false, std::memory_order_relaxed)) { why = "new settings from the manager app"; end = StreamEnd::Reconfigure; break; }
+                if (ConnectionChanging() || g_reconfig_request.exchange(false, std::memory_order_relaxed)) { why = "new settings from the manager app"; end = StreamEnd::Reconfigure; break; }
                 if (g_app_excluded.load(std::memory_order_relaxed)) { why = "this app was excluded"; end = StreamEnd::Disabled; break; }
                 if (g_ui_session_active.load(std::memory_order_relaxed) && g_game_presented_in_ui.load(std::memory_order_relaxed)) { why = "a game is on screen"; end = StreamEnd::GameGone; break; }   /* v0.7.14 */
                 if (g_detach_on_home && !g_ui_session_active.load(std::memory_order_relaxed)) {
@@ -8955,7 +8957,7 @@ namespace ams::mitm::applet {
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 if (live && !g_stream_enabled.load(std::memory_order_relaxed)) { why = "turned off from the overlay"; end = StreamEnd::Disabled; break; }
                 if (live && g_applet_needs_memory.load(std::memory_order_relaxed)) { why = "an applet needs the memory"; end = StreamEnd::Disabled; break; }
-                if (live && g_reconfig_request.exchange(false, std::memory_order_relaxed)) { why = "new settings from the manager app"; end = StreamEnd::Reconfigure; break; }
+                if (live && (ConnectionChanging() || g_reconfig_request.exchange(false, std::memory_order_relaxed))) { why = "new settings from the manager app"; end = StreamEnd::Reconfigure; break; }
                 if (live && g_app_excluded.load(std::memory_order_relaxed)) { why = "this app was excluded"; end = StreamEnd::Disabled; break; }
                 if (live && (i & 7) == 0 && UsbViewerSaidBye()) { why = "the viewer closed"; end = StreamEnd::ViewerGone; break; }   /* v0.7.12 */
                 /* exp/detach-on-home: present stall is a probe only - loads also

@@ -34,6 +34,8 @@ run "adaptive USB quality, hysteresis, recovery and stage timings" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/usb_quality_test.cpp -o $tmp/usb_quality_test && $tmp/usb_quality_test"
 run "in-place capture retry bounds, recovery and VIC addresses" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/inplace_test.cpp -o $tmp/inplace_test && $tmp/inplace_test"
+run "live connection switching, USB presets and worker handoff" \
+    bash -c "g++ -std=c++20 -pthread -O2 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/live_connection_test.cpp -o $tmp/live_connection_test && $tmp/live_connection_test"
 run "keyframe spacing over USB / network (usb_keyframe_interval)" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/gop_test.cpp -o $tmp/gop_test && $tmp/gop_test"
 run "audout read boundaries preserve interleaved PCM frames" \
