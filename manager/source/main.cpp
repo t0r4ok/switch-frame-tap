@@ -42,7 +42,7 @@
 
 namespace {
 
-    constexpr const char *AppVersion  = "0.7.26";
+    constexpr const char *AppVersion  = "0.7.26-usb2-q1";
     constexpr u64 ModuleTid           = 0x0100000000000C20ull;
     constexpr const char *ModuleDir   = "sdmc:/atmosphere/contents/0100000000000C20";
     constexpr const char *ModuleNsp   = "sdmc:/atmosphere/contents/0100000000000C20/exefs.nsp";
@@ -198,11 +198,11 @@ namespace {
 
     /* ---- settings (config.ini) ------------------------------------------ */
 
-    const char *const QualityNames[]  = { "High", "Medium", "Low" };
+    const char *const QualityNames[]  = { "High", "Medium", "Low", "Ultra", "Maximum" };
     const char *const ConnKeys[]      = { "usb", "webcam", "webcam-any", "network" };
     const char *const ConnNames[]     = { "USB - PC viewer", "USB - webcam (OBS)", "USB - webcam (any app)", "Network" };
     constexpr int ConnCount = 4, ConnNetwork = 3;
-    const char *const QualityKeys[]   = { "high", "medium", "low" };
+    const char *const QualityKeys[]   = { "high", "medium", "low", "ultra", "maximum" };
     const int KeyframeFrames[]        = { 30, 60, 120, 240 };
     const char *const KeyframeNames[] = { "Every 0.5 s", "Every second", "Every 2 s", "Every 4 s" };
     const int DelaySeconds[]          = { 5, 10, 20, 30, 60 };
@@ -210,6 +210,7 @@ namespace {
     constexpr int ComboCustom = 4;   /* v0.7.11: screenshot_custom */
 
     struct Settings {
+        int manual_qp = 0;
         int quality = 0;        /* index into QualityKeys */
         int keyframe = 1;       /* index into KeyframeFrames */
         bool cap720 = false;
@@ -269,7 +270,11 @@ namespace {
             std::fclose(f);
         }
         std::string v;
-        if (IniGet(ini, "quality", &v)) { for (int i = 0; i < 3; ++i) { if (v == QualityKeys[i]) { s.quality = i; } } }
+        if (IniGet(ini, "qp", &v) && v.find_first_not_of("0123456789") == std::string::npos && v.size() <= 2) {
+            const int q = std::atoi(v.c_str());
+            if (q >= 10 && q <= 40) { s.manual_qp = q; }
+        }
+        if (IniGet(ini, "quality", &v)) { for (int i = 0; i < 5; ++i) { if (v == QualityKeys[i]) { s.quality = i; } } }
         if (IniGet(ini, "keyframe_interval", &v)) { for (int i = 0; i < 4; ++i) { if (std::atoi(v.c_str()) == KeyframeFrames[i]) { s.keyframe = i; } } }
         if (IniGet(ini, "max_resolution", &v)) { s.cap720 = v == "720"; }
         if (IniGet(ini, "scale_to_1080", &v)) { s.scale1080 = v == "1"; }
@@ -307,7 +312,7 @@ namespace {
         sft::shotbuttons::Format(s.shot_mask, s.shot_capture, custom, sizeof(custom));
         std::fprintf(f,
             "# Switch Frame Tap settings - written by the manager app; editing by hand is fine.\n"
-            "# quality: high | medium | low  (high: the best picture and the most USB bandwidth)\n"
+            "# quality: high | medium | low | ultra | maximum (last two for USB viewer only)\n"
             "quality = %s\n"
             "# keyframe_interval: frames between keyframes (60 = once a second at 60 fps)\n"
             "keyframe_interval = %d\n"
@@ -363,6 +368,7 @@ namespace {
             QualityKeys[s.quality], KeyframeFrames[s.keyframe], s.usb_gop, s.cap720 ? "720" : "1080", s.scale1080 ? 1 : 0, s.mem_boost ? 1 : 0,
             DelaySeconds[s.delay], s.any_fw ? 1 : 0, s.shot ? 1 : 0, s.shot_combo, custom, s.shot_album ? "album" : "app", s.detach_home ? 1 : 0, s.screen_off ? 1 : 0, s.early.c_str(),
             s.audio ? 1 : 0, s.volume, ConnKeys[s.conn], s.home_menu ? 1 : 0, s.overlays ? 1 : 0, s.hb_docked ? 1 : 0, s.viewer_input ? 1 : 0, s.update_betas ? 1 : 0);
+        if (s.manual_qp) { std::fprintf(f, "qp = %d\n", s.manual_qp); }
         std::fclose(f);
         return true;
     }
@@ -762,10 +768,10 @@ namespace {
             /* ---- Picture ---- */
             {
                 Page p{ "Picture", {} };
-                p.rows.push_back(Choice("Quality", [this] { return std::string(QualityNames[set.quality]); },
-                    [this](int d) { set.quality = (set.quality + (d > 0 ? 1 : 2)) % 3; Saved(); },
-                    "High is the sharpest picture: about 80 Mbps in a fast 1080p race, so a recording from the PC viewer "
-                    "takes about 600 MB a minute. Medium is roughly half that and Low about a third, still clean. "
+                p.rows.push_back(Choice("Quality", [this] { return set.manual_qp ? "QP " + std::to_string(set.manual_qp) : std::string(QualityNames[set.quality]); },
+                    [this](int d) { set.manual_qp = 0; set.quality = (set.quality + (d > 0 ? 1 : 4)) % 5; Saved(); },
+                    "Ultra and Maximum preserve motion detail over USB and adapt to congestion. Other connections use High. "
+                    "Higher quality uses more bandwidth and recording space. "
                     "Calm games and 720p need much less. Lower it if the stream stutters on a slow cable or PC."));
                 p.rows.push_back(Choice("Keyframes", [this] { return std::string(KeyframeNames[set.keyframe]); },
                     [this](int d) { set.keyframe = (set.keyframe + (d > 0 ? 1 : 3)) % 4; Saved(); },

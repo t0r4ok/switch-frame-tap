@@ -33,6 +33,8 @@ typedef struct {
     double fps, dec_fps, mbps, pc, con, dec_ms, dec_max, draw_ms, gap_max, a_kbs, a_q;
     long skipped, lost, keyframes, underruns, resyncs, sessions, packets;
     int qmax, w, h, have;
+    unsigned qp, target, fallback;
+    double fence;
 } hud_sec;
 static hud_sec g_hs;
 
@@ -300,7 +302,7 @@ static void hud_draw(SDL_Renderer *ren, int W, int H, const char *conn, const ch
     } else if (g_hud == HUD_GRAPHS || g_hud == HUD_FULL) {
         const int full = g_hud == HUD_FULL;
         const int px = ix, py = 8, pw = full ? 452 : 392;
-        const int ph = full ? 600 : 314;
+        const int ph = full ? 642 : 314;
         ui_rrect(ren, px, py, pw, ph, 14, hud_panel);
         /* three numbers: frames, delay, bitrate */
         const int hw = (pw - 28 - 16) / 3;
@@ -351,7 +353,7 @@ static void hud_draw(SDL_Renderer *ren, int W, int H, const char *conn, const ch
             up_hud_text(ut, sizeof(ut));
             char v[18][48];
             const char *k[18] = { "Picture", "Connection", "Decoder", "Draw", "Upscaling", "Worst gap", "Skipped", "Packets lost",
-                                  "Keyframes", "Queue max", "Sound", "Sound buffer", "Underruns", "Recording" };
+                                  "Keyframes", "Queue max", "Sound", "Sound buffer", "Underruns", "Recording", "Frame QP", "GPU fence", "Cleanup", "Colour pass" };
             snprintf(v[0], 48, "%dx%d H.264", g_hs.w, g_hs.h);
             snprintf(v[1], 48, "%s", conn);
             snprintf(v[2], 48, "%.2f ms %s", g_hs.dec_ms, g_dec_mode);
@@ -366,7 +368,15 @@ static void hud_draw(SDL_Renderer *ren, int W, int H, const char *conn, const ch
             snprintf(v[11], 48, "%.0f ms", g_hs.a_q);
             snprintf(v[12], 48, "%ld (%ld)", g_hs.underruns, g_hs.resyncs);
             snprintf(v[13], 48, "%s", rec[0] ? rec : "off");
-            for (int i = 0; i < 14; i++) {
+            if (g_hs.target) snprintf(v[14], 48, "%u (I %u +%u)", g_hs.qp, g_hs.target, g_hs.fallback);
+            else if (g_hs.qp) snprintf(v[14], 48, "%u", g_hs.qp);
+            else strcpy(v[14], "-");
+            if (g_hs.fence >= 0 && g_hs.qp) snprintf(v[15], 48, "%.2f ms", g_hs.fence);
+            else strcpy(v[15], "-");
+            snprintf(v[16], 48, "%s", g_cleanup && !g_cleanup_active ? "Inactive" : cleanup_names[g_cleanup_active]);
+            if (g_colour_ms >= 0 && (g_cleanup_active || g_up.active)) snprintf(v[17], 48, "%.3f ms", g_colour_ms);
+            else strcpy(v[17], "-");
+            for (int i = 0; i < 18; i++) {
                 const int cx = (i & 1) ? c2 : c1, ry = gy + (i / 2) * 21;
                 text_draw(ren, k[i], cx + 2, ry, 12, 0, hud_dim, 0);
                 char vv[48];

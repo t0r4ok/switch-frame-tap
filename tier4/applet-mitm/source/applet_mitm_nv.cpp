@@ -54,6 +54,7 @@
 #include "applet_mitm_net.hpp"
 #include "applet_mitm_slotmatch.hpp"
 #include "applet_mitm_idlework.hpp"
+#include "applet_mitm_usb_quality.hpp"
 #include "applet_mitm_gop.hpp"
 #include "applet_mitm_ovlprobe.hpp"
 #include "applet_mitm_overlay.hpp"
@@ -111,6 +112,7 @@ namespace ams::mitm::applet {
     constinit u32  g_nvframe_n     = 120;
     constinit bool g_nvstream_armed = false;
     constinit u32  g_nvstream_n    = 3600;
+    constinit bool g_usb_quality = false;
     constinit u32  g_nvstream_qp   = 20;
     constinit u32  g_nvstream_gop  = 0;
     constinit bool g_live_armed    = false;
@@ -3473,12 +3475,12 @@ namespace ams::mitm::applet {
         /* Fill GameSurface for an already-running Album / SwitchU (100D) when
          * binder setPreallocatedBuffer was missed (process started before vi:m). */
         bool DiscoverAlbumSurface(::ams::svc::Handle dbg, GameSurface *out) {
-            /* Soak sizes: SwitchU 1280x720 × 2 slots ≈ 3932160 B each (7864320 total).
+            /* Soak sizes: SwitchU 1280x720 Р“вЂ” 2 slots РІвЂ°в‚¬ 3932160 B each (7864320 total).
              * Also try stock-ish 720p/1080p contiguous layouts. */
             static constexpr u64 Wants[] = {
-                7864320ull,                 /* 2 × 3932160 (SwitchU) */
-                2ull * 8847360ull,          /* 2 × 1080p slot */
-                3ull * 8847360ull,          /* 3 × 1080p (FbSwapSize) */
+                7864320ull,                 /* 2 Р“вЂ” 3932160 (SwitchU) */
+                2ull * 8847360ull,          /* 2 Р“вЂ” 1080p slot */
+                3ull * 8847360ull,          /* 3 Р“вЂ” 1080p (FbSwapSize) */
                 3ull * 3932160ull,
             };
             u64 base = 0, want = 0;
@@ -3576,7 +3578,7 @@ namespace ams::mitm::applet {
             if (!UiSourceFind(std::addressof(vpid), std::addressof(base), std::addressof(ug))) {
                 /* SwitchU replaces HOME: no stock vi shared buffer. Give cold-boot
                  * SwitchU ~3.5s to remount through vi:m (binders) before seeding
-                 * content-sync slots — binders → fence path (~60fps); seed → ~14fps.
+                 * content-sync slots РІР‚вЂќ binders РІвЂ вЂ™ fence path (~60fps); seed РІвЂ вЂ™ ~14fps.
                  * Only with SwitchU: without it this is v0.7.20's "not found". */
                 const bool swu = SwitchUOpen();
                 if (swu && !g_applet_surface.armed) {
@@ -3585,7 +3587,7 @@ namespace ams::mitm::applet {
                         LogLine("   live-ui: waiting up to 3.5s for 100D binders (SwitchU remount)");
                         said_wait = true;
                     }
-                    /* Ask SwitchU to remount (fresh managed layer → binder handshake). */
+                    /* Ask SwitchU to remount (fresh managed layer РІвЂ вЂ™ binder handshake). */
                     constexpr const char NeedRemount[] = "sdmc:/config/switch-frame-tap/need_capture_remount";
                     static_cast<void>(fs::CreateDirectory("sdmc:/config/switch-frame-tap"));
                     static_cast<void>(fs::DeleteFile(NeedRemount));
@@ -8571,11 +8573,15 @@ namespace ams::mitm::applet {
             u32 ab_variant = 0;
             /* v0.7: the QP this stream codes at now - the quality setting, or
              * higher while the network rate control needs it (below) */
+            const bool metrics = live && !uvc && !g_tx_net && !g_nvab_armed;
+            const bool adaptive = metrics && g_usb_quality && (qp == 14 || qp == 16);
+            usb_quality::Control quality(qp);
+            if (adaptive) { LogLine("   USB quality: I/P %u/%u adaptive 120 Mbps", qp, quality.predicted()); }
             u8 cur_qp = qp;
             auto prep_p = [&](u32 v) {
                 u8 *ps = s.x.a + L.off_setup_p;
                 std::memcpy(ps, L.p_setup, 0x1000);
-                const u8 pq = static_cast<u8>((v & 1) ? (cur_qp + 2 > 51 ? 51 : cur_qp + 2) : cur_qp);
+                const u8 pq = adaptive ? quality.predicted() : static_cast<u8>((v & 1) ? (cur_qp + 2 > 51 ? 51 : cur_qp + 2) : cur_qp);
                 ps[SetupRcQpP] = pq;
                 ps[SetupRcQpI] = pq;
                 if (v & 2) {
@@ -8667,7 +8673,7 @@ namespace ams::mitm::applet {
             u64 t_window = loop_t0;
             /* One encode "in flight": submitted, not yet collected. Collecting
              * it waits for NVENC, then sends the frame exactly as before. */
-            struct InFlight { bool active; u32 i; u32 pic; u32 fence; u64 t_submit; bool is_idr; u32 pos; u64 present_ns, rn, vic_ns, t0, t1, flush_ns; u32 crop = 0; bool center = false; };
+            struct InFlight { bool active; u32 i; u32 pic; u32 fence; u64 t_submit; bool is_idr; u32 pos; u64 present_ns, rn, vic_ns, t0, t1, flush_ns; u32 crop = 0; bool center = false; u64 gpu_ns = 0; };
             u64 w_read = 0, w_flush = 0, w_vic = 0, w_enc = 0, w_fence0 = 0;
             u64 w_u_wait = 0, w_u_audio = 0, w_u_hdr = 0, w_u_post = 0;   /* v0.7.21: where the USB time of a frame goes */
             u32 w_u_audio_n = 0, w_u_n = 0;
@@ -8703,6 +8709,27 @@ namespace ams::mitm::applet {
             u64 sp_copied = 0, sp_submit = 0, sp_enc = 0, sp_sent = 0;
             u32 sp_n = 0;
             /* true: stop the loop (why/end set) */
+            // Only one capture worker. Keep the histograms off its stack.
+            static usb_quality::Timing stages[9];
+            for (auto &stage : stages) { stage = {}; }
+            u64 qbytes[2] = {}, qstart = 0, qwindow = 0, qfirst = 0, qlast = 0;
+            u32 qcount[2] = {}, qlargest[2] = {}, qpeak = 0, qframes = 0, qbatch = 0;
+            auto log_quality = [&]() {
+                if (!qframes) { return; }
+                static constexpr const char *names[] = { "GPU fence", "acquisition residual", "read", "VIC", "submit", "encoder to collect", "previous USB", "audio", "remaining pre-header" };
+                for (u32 j = 0; j < 9; ++j) {
+                    const auto &h = stages[j];
+                    LogLine("   USB stage %s us avg %u p95<=%u max %u", names[j], h.mean(), h.p95(), h.peak);
+                    stages[j] = {};
+                }
+                LogLine("   USB quality %u frames: requested %u current I/P %u/%u, changes %u, errors %u; IDR avg/max %u/%u B, P avg/max %u/%u B, avg/peak (15 frames) Mbps %u/%u",
+                        qframes, qp, cur_qp, adaptive ? quality.predicted() : cur_qp + 2, quality.changes, errs,
+                        static_cast<u32>(qbytes[1] / (qcount[1] ? qcount[1] : 1)), qlargest[1],
+                        static_cast<u32>(qbytes[0] / (qcount[0] ? qcount[0] : 1)), qlargest[0],
+                        qlast > qfirst ? static_cast<u32>((qbytes[0] + qbytes[1]) * 8000 / (qlast - qfirst)) : 0, qpeak);
+                qframes = qpeak = qcount[0] = qcount[1] = qlargest[0] = qlargest[1] = 0;
+                qbytes[0] = qbytes[1] = 0;
+            };
             auto collect = [&](InFlight &f) -> bool {
                 f.active = false;
                 const u64 w0 = armTicksToNs(armGetSystemTick());
@@ -8717,7 +8744,12 @@ namespace ams::mitm::applet {
                 const u64 t3 = armTicksToNs(armGetSystemTick());
                 const u64 enc_wait = t3 - w0;       /* what the encode cost us beyond the overlap */
                 const u32 bytes = st.total_bit_count / 8;
-                if (st.ucode_error_status != 0 || bytes == 0 || st.bitstream_start_pos != 0 || bytes > max_frame) {
+                // Valid NVENC captures also have error_status=2 (Run I). Only
+                // firmware errors, invalid offsets or unsafe lengths reject an AU.
+                if (st.ucode_error_status != 0 || st.bitstream_start_pos != 0 ||
+                    !usb_quality::Fits(bytes, max_frame, L.bits_size)) {
+                    if (adaptive) { quality.overflow(); }
+                    if (errs < 3) { LogLine("   nvstream: rejected %u bytes (arena %u, stage %u), status %u ucode %u", bytes, L.bits_size, max_frame, st.error_status, st.ucode_error_status); }
                     ++errs;
                     need_idr = true;       /* never predict from a frame we did not send */
                     pos = 0;
@@ -8766,6 +8798,7 @@ namespace ams::mitm::applet {
                     pending = false;
                 }
                 const u64 t3w = armTicksToNs(armGetSystemTick());
+                u64 audio_ns = 0;
                 w_u_wait += t3w - t3;
                 /* v0.3: the game audio since the last frame, as its own packet -
                  * nothing else is in flight on the endpoint at this point.
@@ -8787,7 +8820,7 @@ namespace ams::mitm::applet {
                             why = "USB audio send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true;
                         }
                         audio_bytes += an;
-                        w_u_audio += armTicksToNs(armGetSystemTick()) - t3w; ++w_u_audio_n;
+                        audio_ns = armTicksToNs(armGetSystemTick()) - t3w; w_u_audio += audio_ns; ++w_u_audio_n;
                     }
                 }
                 /* v0.7.24: Report a problem - a piece of the log a frame, while asked */
@@ -8812,12 +8845,50 @@ namespace ams::mitm::applet {
                 h.length = payload;
                 h.block_h_log2 = f.crop;      /* v0.7.16: with bit 5, the part of the picture to show (w << 16 | h, from the top left) */
                 h.kind = f.i;                 /* frame number */
+                if (metrics) {
+                    // H.264 flags 9 and 10..15: telemetry present and current picture QP.
+                    const unsigned picture_qp = f.is_idr ? cur_qp : (adaptive ? quality.predicted() : cur_qp + 2);
+                    h.flags |= static_cast<u16>(512u | (picture_qp << 10));
+                    // Preserve crop dimensions. Otherwise pack fence us, target I QP and fallback depth.
+                    if (!f.crop) {
+                        const u32 gpu_us = static_cast<u32>(f.gpu_ns / 1000);
+                        h.block_h_log2 = (gpu_us > 0xfffff ? 0xfffff : gpu_us) | (qp << 20) | ((cur_qp - qp) << 26);
+                    }
+                }
                 std::memcpy(g_usb_hdr, std::addressof(h), sizeof(h));
                 size_t hs = 0;
                 if (!UsbSendBuffer(g_usb_hdr, sizeof(SftHdrWire), std::addressof(hs))) { why = "USB header send failed (viewer gone?)"; end = StreamEnd::ViewerGone; return true; }
                 const u64 t5h = armTicksToNs(armGetSystemTick());
                 if (!UsbPostAsync(g_stream_stage[parity], payload, std::addressof(urb))) { why = "USB post failed"; end = StreamEnd::ViewerGone; return true; }
                 w_u_hdr += t5h - t5; w_u_post += armTicksToNs(armGetSystemTick()) - t5h; ++w_u_n;
+                if (metrics) {
+                    if (adaptive) { quality.sample(t5, payload, t3w - t3); }
+                    const unsigned kq = f.is_idr ? 1 : 0;
+                    qbytes[kq] += payload; ++qcount[kq];
+                    if (payload > qlargest[kq]) { qlargest[kq] = payload; }
+                    if (!qframes) { qfirst = qlast ? qlast : f.t0; }
+                    qlast = t5;
+                    if (!qstart) { qstart = t5; }
+                    else {
+                        qwindow += payload;
+                        if (++qbatch >= 15 && t5 > qstart) {
+                            const u32 rate = static_cast<u32>(qwindow * 8000 / (t5 - qstart));
+                            if (rate > qpeak) { qpeak = rate; }
+                            qwindow = 0; qstart = t5; qbatch = 0;
+                        }
+                    }
+                    ++qframes;
+                    if (f.present_ns && f.t1 >= f.present_ns) {
+                        const u64 before = f.t1 - f.present_ns, accounted = f.gpu_ns + f.rn;
+                        stages[0].add(f.gpu_ns);
+                        stages[1].add(before > accounted ? before - accounted : 0);
+                        stages[2].add(f.rn); stages[3].add(f.vic_ns);
+                        stages[4].add(f.t_submit > f.t1 + f.vic_ns ? f.t_submit - f.t1 - f.vic_ns : 0);
+                        stages[5].add(t3 - f.t_submit);
+                        stages[6].add(t3w - t3); stages[7].add(audio_ns);
+                        stages[8].add(t5 - t3w - audio_ns);
+                    }
+                }
                 pending = true;
                 parity ^= 1;
                 last_sent = f.i;
@@ -8961,6 +9032,7 @@ namespace ams::mitm::applet {
                     s.idle_work = { [](void *p) -> bool { return (*static_cast<decltype(hook) *>(p))(); }, std::addressof(hook) };
                 }
                 s.ip_hold = live && ShotRequestPending();   /* a screenshot needs the copy */
+                const u64 fence_before = s.fence_wait_sum;
                 const bool got = s.Capture(dbg, slot_base, std::addressof(rn), std::addressof(sg), std::addressof(dropped));
                 if (got && early) { s.idle_work.Poll(); }   /* NVENC done during the copy: send before the VIC */
                 s.idle_work = {};
@@ -8987,6 +9059,12 @@ namespace ams::mitm::applet {
                 /* v0.6: the experiment - every 600 frames, log the window and
                  * move to the next variant, from an IDR (the previous frame's
                  * encode was collected above: the P setup is free) */
+                if (adaptive && quality.current != cur_qp) {
+                    LogLine("   USB quality: QP %u -> %u (%s)", cur_qp, quality.current, quality.reason);
+                    cur_qp = quality.current;
+                    s.SetSetupByte(SetupRcQpI, cur_qp);
+                    if (gop) { prep_p(ProductionVariant); }
+                }
                 /* v0.7: network rate control. Run AO (docked 1080p on Wi-Fi):
                  * the link carried 20-29 Mbps; a fast race at Medium wants
                  * ~40, so frames queued - 7-30 fps and 100-350 ms of delay.
@@ -9077,7 +9155,7 @@ namespace ams::mitm::applet {
                     j.me_in  = mes[(pos - 1) & 1];
                     j.me_out = mes[pos & 1];
                 }
-                fl = InFlight{ true, i, pic++, 0, 0, pos == 0, pos, present_ns, rn, t2 - t1, t0, t1, s.last_flush_ns, s.dyn_out, s.dyn_center };
+                fl = InFlight{ true, i, pic++, 0, 0, pos == 0, pos, present_ns, rn, t2 - t1, t0, t1, s.last_flush_ns, s.dyn_out, s.dyn_center, s.fence_wait_sum - fence_before };
                 if (NvfSubmit(s.x, fl.pic, j, std::addressof(fl.fence), std::addressof(fl.t_submit)) != 0) {
                     fl.active = false; why = "NVENC submit rejected"; end = StreamEnd::Failed; break;
                 }
@@ -9104,6 +9182,7 @@ namespace ams::mitm::applet {
                  * and a progress line, so a stream that dies midway says how
                  * far it got */
                 if ((i + 1) % progress_every == 0) {
+                    log_quality();
                     log_stalls();
                     {
                         const u64 wn = armTicksToNs(armGetSystemTick());
@@ -9115,7 +9194,7 @@ namespace ams::mitm::applet {
                             static_cast<void>(ClockRateOf(0x40000001u /* CPU */, std::addressof(cpu_hz)));
                             static_cast<void>(ClockRateOf(0x40000039u /* EMC */, std::addressof(emc_hz)));
                             const u32 sn = sp_n ? sp_n : 1;
-                            LogLine("   nvstream age split avg us: present->copied %llu, ->submitted %llu, ->encoded %llu, ->sent %llu (%u frames); CPU %u MHz, memory %u MHz",
+                            LogLine("   nvstream age split avg us: present->copied %llu, ->submitted %llu, ->collect start %llu, ->header ready %llu (%u frames); CPU %u MHz, memory %u MHz",
                                     static_cast<unsigned long long>(sp_copied / sn / 1000), static_cast<unsigned long long>(sp_submit / sn / 1000),
                                     static_cast<unsigned long long>(sp_enc / sn / 1000), static_cast<unsigned long long>(sp_sent / sn / 1000), sp_n,
                                     cpu_hz / 1000000, emc_hz / 1000000);
@@ -9204,6 +9283,7 @@ namespace ams::mitm::applet {
                     }
                 }
             }
+            log_quality();
             if (uvc) {
                 if (pending) { UvcWaitSent(); ++sent; pending = false; }
                 UvcLogStats("nvstream");
@@ -9272,7 +9352,7 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(wall ? s_bytes * 8 * 1000 / wall : 0),
                     n_i, static_cast<unsigned long long>(n_i ? s_bytes_i / n_i : 0),
                     n_p, static_cast<unsigned long long>(n_p ? s_bytes_p / n_p : 0), clock_fixes);
-            LogLine("   nvstream: console latency, the game's present -> header sent: avg %llu us, max %llu us",
+            LogLine("   nvstream: console latency, game queue -> header ready: avg %llu us, max %llu us",
                     static_cast<unsigned long long>(s_age / nd / 1000), static_cast<unsigned long long>(m_age / 1000));
             LogLine("   nvstream: present fences: %u waited, avg %llu us, max %llu us, %u timed out (250 ms), %u presents without a readable fence; %u read(s) redone (the slot may have been reused while it was read)",
                     s.fence_waits, static_cast<unsigned long long>(s.fence_waits ? s.fence_wait_sum / s.fence_waits / 1000 : 0),

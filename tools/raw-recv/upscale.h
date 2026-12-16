@@ -30,6 +30,9 @@ enum { UP_OFF = 0, UP_FSR, UP_NIS, UP_COUNT };
 static const char *const up_name[UP_COUNT] = { "off", "FSR 1", "NIS" };
 static const char *const up_key[UP_COUNT] = { "off", "fsr", "nis" };
 #endif
+static int g_cleanup, g_cleanup_active;
+static const char *const cleanup_names[] = { "Off", "Light", "Balanced", "Strong" };
+static double g_colour_ms = -1;
 static int g_upscaler = UP_OFF;          /* the choice (viewer.ini: upscaler=) */
 /* v0.7.16: dynamic resolution - the part of the frame (from its top left) the
  * game drew this time; the rest is older picture. 0: the whole frame. The
@@ -71,7 +74,7 @@ static void up_set_by_key(const char *k)
  * (and U switches between the two on the fly - raw-view.c ren_swap) */
 static const char *up_driver_for(int mode)
 {
-    return (mode == UP_FSR || mode == UP_NIS) ? "opengl" : "direct3d11";
+    return (mode == UP_FSR || mode == UP_NIS || (mode == UP_OFF && g_cleanup)) ? "opengl" : "direct3d11";
 }
 
 static void up_pick_renderer(void)
@@ -87,7 +90,7 @@ static int up_needs_swap(SDL_Renderer *ren)
 {
 #ifdef _WIN32
     SDL_RendererInfo ri;
-    if (g_upscaler == UP_OFF || SDL_GetRendererInfo(ren, &ri) != 0) return 0;
+    if ((g_upscaler == UP_OFF && !g_cleanup) || SDL_GetRendererInfo(ren, &ri) != 0) return 0;
     return strcmp(ri.name, up_driver_for(g_upscaler)) != 0;
 #else
     (void)ren;
@@ -207,6 +210,10 @@ typedef ptrdiff_t up_GLsizeiptr;
     X(void, glTexParameteri, (GLenum, GLenum, GLint)) \
     X(void, glPixelStorei, (GLenum, GLint)) \
     X(void, glViewport, (GLint, GLint, GLsizei, GLsizei)) \
+    X(void, glGenQueries, (GLsizei, GLuint *)) \
+    X(void, glBeginQuery, (GLenum, GLuint)) \
+    X(void, glEndQuery, (GLenum)) \
+    X(void, glGetQueryObjectuiv, (GLuint, GLenum, GLuint *)) \
     X(void, glDrawArrays, (GLenum, GLint, GLsizei)) \
     X(void, glGetIntegerv, (GLenum, GLint *)) \
     X(GLboolean, glIsEnabled, (GLenum)) \
@@ -219,7 +226,8 @@ UP_GL_FUNCS(UP_DECL)
 
 typedef struct {
     int tried, ok, nis_ok;
-    GLuint vao, fbo, ubo;
+    GLuint vao, fbo, ubo, colour_timer;
+    int timer_pending;
     GLuint p_yuv, p_easu, p_rcas, p_nis, p_show;
     GLuint t_y, t_u, t_v, t_uv, t_rgb, t_mid, t_coef_scale, t_coef_usm;
     GLuint t_ss;                         /* render scale > 100: the sharpened picture before it is scaled down to the window */
@@ -240,10 +248,45 @@ static const char *up_fs_yuv =
     "uniform vec2 size;\n"
     "uniform int nv12;\n"                     /* U and V together in tu (the GPU decoder's NV12) */
     "out vec4 o;\n"
+    "uniform int cleanup;\n"
+    "uniform ivec4 region;\n"
+    "vec2 chroma(vec2 p) {\n"
+    "    return nv12 != 0 ? texture(tu,p).rg : vec2(texture(tu,p).r,texture(tv,p).r);\n"
+    "}\n"
+    "// Keep strong gradients, text and high-contrast chroma edges. Give weak\n"
+    "// steps at transform boundaries extra weight only on locally flat sides.\n"
+    "void cleanPixel(vec2 uv, inout float y, inout vec2 c) {\n"
+    "    ivec2 px = ivec2(gl_FragCoord.xy);\n"
+    "    if (any(lessThan(px,region.xy+2)) || any(greaterThanEqual(px,region.xy+region.zw-2))) return;\n"
+    "    float strength = cleanup == 1 ? 0.38 : cleanup == 2 ? 0.66 : 0.94;\n"
+    "    float center = texture(ty,uv).r;\n"
+    "    float lsum = 0.0, lweight = 1.0, cweight = 1.0;\n"
+    "    vec2 csum = vec2(0);\n"
+    "    const ivec2 dirs[4] = ivec2[4](ivec2(1,0),ivec2(-1,0),ivec2(0,1),ivec2(0,-1));\n"
+    "    for (int i=0;i<4;i++) {\n"
+    "        ivec2 d = dirs[i];\n"
+    "        vec2 stepUV = vec2(d)/size;\n"
+    "        float nearY = texture(ty,uv+stepUV).r;\n"
+    "        float delta = nearY-center;\n"
+    "        float side = max(abs(texture(ty,uv-stepUV).r-center),abs(texture(ty,uv+2.0*stepUV).r-nearY));\n"
+    "        int edge = i<2 ? max(px.x,px.x+d.x) : max(px.y,px.y+d.y);\n"
+    "        float block = (edge % 4 == 0) ? 1.0-smoothstep(2.0,7.0,side*255.0) : 0.0;\n"
+    "        float w = (0.32+block*1.15)*(1.0-smoothstep(3.0,9.0+block*6.0,abs(delta)*255.0));\n"
+    "        lsum += w*delta;\n"
+    "        lweight += w;\n"
+    "        vec2 dc = chroma(uv+2.0*stepUV)-c;\n"
+    "        float cw = 0.36*(1.0-smoothstep(0.01,0.055,length(dc)))*(1.0-smoothstep(0.015,0.07,abs(delta)));\n"
+    "        csum += cw*dc;\n"
+    "        cweight += cw;\n"
+    "    }\n"
+    "    y += strength*clamp(lsum/lweight,-0.014,0.014)*(255.0/219.0);\n"
+    "    c += strength*csum/cweight;\n"
+    "}\n"
     "void main() {\n"
     "  vec2 uv = gl_FragCoord.xy / size;\n"   /* texture row 0 = the picture's top, and so is the FBO's */
     "  float y = (texture(ty, uv).r - 16.0 / 255.0) * (255.0 / 219.0);\n"
     "  vec2 c = nv12 != 0 ? texture(tu, uv).rg : vec2(texture(tu, uv).r, texture(tv, uv).r);\n"
+    "  if (cleanup != 0) cleanPixel(uv,y,c);\n"
     "  float u = (c.x - 128.0 / 255.0) * (255.0 / 224.0);\n"
     "  float v = (c.y - 128.0 / 255.0) * (255.0 / 224.0);\n"
     "  o = vec4(clamp(vec3(y + 1.5748 * v, y - 0.1873 * u - 0.4681 * v, y + 1.8556 * u), 0.0, 1.0), 1.0);\n"
@@ -280,9 +323,10 @@ static const char *up_fs_show =
     "#version 430 compatibility\n"
     "layout(binding = 0) uniform sampler2D t;\n"
     "uniform ivec4 vp;\n"
+    "uniform ivec4 crop;\n"
     "uniform int keep;\n"   /* 1: the texture's row 0 is the picture's bottom (the render-scale pass), no flip */
     "out vec4 o;\n"
-    "void main() { vec2 q = (gl_FragCoord.xy - vec2(vp.xy)) / vec2(vp.zw); if (keep == 0) q.y = 1.0 - q.y; o = texture(t, q); }\n";
+    "void main() { vec2 q = (gl_FragCoord.xy - vec2(vp.xy)) / vec2(vp.zw); if (keep == 0) q.y = 1.0 - q.y; if (crop.z>0) q=(vec2(crop.xy)+clamp(q*vec2(crop.zw),vec2(0.5),vec2(crop.zw)-0.5))/vec2(textureSize(t,0)); o = texture(t, q); }\n";
 
 static const char *up_cs_nis_head =
     "#version 430 compatibility\n"
@@ -710,6 +754,7 @@ static GLuint fbits(float f) { GLuint u; memcpy(&u, &f, 4); return u; }
  * leaves dynamic-resolution frames to the copy) */
 static int up_draw_ex(SDL_Renderer *ren, uint8_t *const data[3], const int linesize[3], int W, int H, int mode, int nv12, const GLuint *ext)
 {
+    g_cleanup_active = 0;
     g_up.active = 0;
     (void)ext;
 #ifdef __APPLE__
@@ -730,7 +775,7 @@ static int up_draw_ex(SDL_Renderer *ren, uint8_t *const data[3], const int lines
 #ifdef _WIN32
     if (mode == UP_RTX) return vsr_draw(ren, data, linesize, W, H, nv12);
 #endif
-    if (mode == UP_OFF && !ext) { g_up_why[0] = 0; return 0; }
+    if (mode == UP_OFF && !ext && !g_cleanup) { g_up_why[0] = 0; return 0; }
     if (!up_init(ren)) return up_skip("unavailable, press U", 0);
     if (mode == UP_NIS && !g_up.nis_ok) { up_skip("NIS unavailable", 0); if (!ext) return 0; mode = UP_OFF; }
     int ow = 0, oh = 0;
@@ -747,7 +792,7 @@ static int up_draw_ex(SDL_Renderer *ren, uint8_t *const data[3], const int lines
         if (sh > UP_SCALE_MAX_DIM) { sw = sw * UP_SCALE_MAX_DIM / sh; sh = UP_SCALE_MAX_DIM; }
         tw = (int)sw; th = (int)sh;
     }
-    if (tw <= cw && th <= ch && mode != UP_OFF) { up_skip("window too small", 0); if (!ext) return 0; mode = UP_OFF; }
+    if (tw <= cw && th <= ch && mode != UP_OFF) { up_skip("window too small", 0); if (!ext && !g_cleanup) return 0; mode = UP_OFF; }
     const int vx = (ow - vw) / 2, vy = (oh - vh) / 2;
 
     SDL_RenderFlush(ren);
@@ -804,7 +849,26 @@ static int up_draw_ex(SDL_Renderer *ren, uint8_t *const data[3], const int lines
     up_glUseProgram(g_up.p_yuv);
     up_glUniform2f(up_glGetUniformLocation(g_up.p_yuv, "size"), (float)W, (float)H);
     up_glUniform1i(up_glGetUniformLocation(g_up.p_yuv, "nv12"), nv12);
+    up_glUniform1i(up_glGetUniformLocation(g_up.p_yuv, "cleanup"), g_cleanup);
+    up_glUniform4i(up_glGetUniformLocation(g_up.p_yuv, "region"), cx, cy, cw, ch);
+    // Never wait on the GPU. Measure the combined colour + cleanup pass.
+    if (!g_up.colour_timer) up_glGenQueries(1, &g_up.colour_timer);
+    if (g_up.timer_pending) {
+        GLuint ready = 0, ns = 0;
+        up_glGetQueryObjectuiv(g_up.colour_timer, GL_QUERY_RESULT_AVAILABLE, &ready);
+        if (ready) {
+            up_glGetQueryObjectuiv(g_up.colour_timer, GL_QUERY_RESULT, &ns);
+            g_colour_ms = ns / 1e6;
+            g_up.timer_pending = 0;
+        }
+    }
+    if (!g_up.timer_pending) up_glBeginQuery(GL_TIME_ELAPSED, g_up.colour_timer);
     up_glDrawArrays(GL_TRIANGLES, 0, 3);
+    if (!g_up.timer_pending) {
+        up_glEndQuery(GL_TIME_ELAPSED);
+        g_up.timer_pending = 1;
+    }
+    g_cleanup_active = g_cleanup;
 
     if (mode == UP_OFF) {
         /* ext, not upscaled: the whole RGB picture scaled onto the screen as SDL would */
@@ -813,8 +877,11 @@ static int up_draw_ex(SDL_Renderer *ren, uint8_t *const data[3], const int lines
         up_glUseProgram(g_up.p_show);
         up_glUniform1i(up_glGetUniformLocation(g_up.p_show, "keep"), 0);
         up_glUniform4i(up_glGetUniformLocation(g_up.p_show, "vp"), vx, vy, vw, vh);
+        GLint crop_loc = up_glGetUniformLocation(g_up.p_show, "crop");
+        up_glUniform4i(crop_loc, cx, cy, cw, ch);
         up_bind(0, g_up.t_rgb);
         up_glDrawArrays(GL_TRIANGLES, 0, 3);
+        up_glUniform4i(crop_loc, 0, 0, 0, 0);
         up_restore(&sv);
         if (g_upscaler == UP_OFF) g_up_why[0] = 0;
         return 1;
@@ -836,7 +903,7 @@ static int up_draw_ex(SDL_Renderer *ren, uint8_t *const data[3], const int lines
         const float sharp = g_fsr_sharpness >= 70
                                 ? 0.25f * (100 - g_fsr_sharpness) / 30.0f
                                 : 0.25f + (70 - g_fsr_sharpness) / 70.0f * 1.75f;
-        GLuint rc[4] = { fbits(SDL_powf(2.f, -sharp)), 0, 0, 0 };
+        GLuint rc[4] = { fbits(SDL_powf(2.f, -sharp - 0.10f * g_cleanup)), 0, 0, 0 };
         if (tw != vw || th != vh) {
             /* render scale: RCAS into a texture of the render size, then scaled
              * down to the window by the GPU's linear filter (a 2x render is a
@@ -866,7 +933,7 @@ static int up_draw_ex(SDL_Renderer *ren, uint8_t *const data[3], const int lines
     } else {
         /* NIS: the compute pass, then whatever scaling is left */
         up_nis_config_t cfg;
-        up_nis_config(&cfg, SDL_min(1.0f, 0.5f * g_fsr_sharpness / 70.0f), cx, cy, cw, ch, W, H, mw, mh);
+        up_nis_config(&cfg, SDL_min(1.0f, 0.5f * g_fsr_sharpness / 70.0f * (1.0f - 0.06f * g_cleanup)), cx, cy, cw, ch, W, H, mw, mh);
         up_glBindBuffer(GL_UNIFORM_BUFFER, g_up.ubo);
         up_glBufferData(GL_UNIFORM_BUFFER, sizeof(cfg), &cfg, GL_STREAM_DRAW);
         up_glBindBufferBase(GL_UNIFORM_BUFFER, 0, g_up.ubo);
@@ -954,6 +1021,7 @@ static void up_hud_text(char *out, size_t cap)
 static void up_reset(void)
 {
     clarity_close();
+    g_cleanup_active = 0; g_colour_ms = -1;
     memset(&g_up, 0, sizeof(g_up));           /* the GL objects go with SDL's context */
     g_up_why[0] = 0;
     g_up_note[0] = 0;

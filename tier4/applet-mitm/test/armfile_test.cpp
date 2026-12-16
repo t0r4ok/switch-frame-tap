@@ -135,6 +135,11 @@ int main() {
         if (!af::Contains(buf, sizeof(buf), "vic")) { std::printf("FAIL: token before NUL missed\n"); ++g_fail; }
     }
 
+    ExpectRelease("quality=ultra\n", "vic exec dbg usb live nvqp=16 usbquality nvgop=60 wait=20 audio");
+    ExpectRelease("quality=maximum\n", "vic exec dbg usb live nvqp=14 usbquality nvgop=60 wait=20 audio");
+    ExpectRelease("quality=ultra\nqp=14\n", "vic exec dbg usb live nvqp=14 nvgop=60 wait=20 audio");
+    ExpectRelease("quality=maximum\nconnection=network\n", "vic exec dbg net live nvqp=20 nvgop=60 wait=20 audio");
+    ExpectRelease("quality=ultra\nconnection=webcam\n", "vic exec dbg usb live nvqp=20 nvgop=60 wait=20 audio uvc");
     /* M98: the release config */
     ExpectRelease("", "vic exec dbg usb live nvqp=20 nvgop=60 wait=20 audio");
     ExpectRelease("# comment\nquality = medium\n", "vic exec dbg usb live nvqp=24 nvgop=60 wait=20 audio");
