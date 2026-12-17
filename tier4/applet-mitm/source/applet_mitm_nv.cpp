@@ -9321,9 +9321,11 @@ namespace ams::mitm::applet {
                 if (pending) { UvcWaitSent(); ++sent; pending = false; }
                 UvcLogStats("nvstream");
             }
-            if (pending && end != StreamEnd::ViewerGone) {   /* a gone viewer's transfer was cancelled */
+            // The OUT worker only signals goodbye. It does not cancel the
+            // IN transfer. Finish it before the next session reuses the stage.
+            if (pending) {
                 size_t got = 0;
-                if (UsbWaitAsync(urb, std::addressof(got))) { ++sent; }
+                if (UsbWaitAsync(urb, std::addressof(got), end == StreamEnd::ViewerGone)) { ++sent; }
             }
             g_vic_quiet = false;
             const u64 wall = armTicksToNs(armGetSystemTick()) - loop_t0;

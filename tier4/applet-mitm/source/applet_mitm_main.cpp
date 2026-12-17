@@ -1815,7 +1815,7 @@ namespace ams::mitm::applet {
         eventClear(std::addressof(::ams::g_usb_ep_in->CompletionEvent));
     }
 
-    bool UsbWaitAsync(u32 urb, size_t *out_sent) {
+    bool UsbWaitAsync(u32 urb, size_t *out_sent, bool viewer_gone) {
         if (out_sent != nullptr) { *out_sent = 0; }
         if (g_tx_net.load(std::memory_order_relaxed)) {
             if (NetWaitAsync(out_sent)) { return true; }
@@ -1824,7 +1824,10 @@ namespace ams::mitm::applet {
         }
         if (::ams::g_usb_ep_in == nullptr) { return false; }
 
-        ::Result rc = eventWait(std::addressof(::ams::g_usb_ep_in->CompletionEvent), ::ams::UsbTimeoutNs);
+        // A goodbye may race the final IN completion. Give it a short
+        // grace period before cancelling through the normal timeout path.
+        const u64 timeout = viewer_gone ? UINT64_C(100000000) : ::ams::UsbTimeoutNs;
+        ::Result rc = eventWait(std::addressof(::ams::g_usb_ep_in->CompletionEvent), timeout);
         if (R_FAILED(rc)) {
             LogLine("   usb: async completion timed out rc=0x%x (host not draining?) - cancelled", rc);
             UsbCancelIn();

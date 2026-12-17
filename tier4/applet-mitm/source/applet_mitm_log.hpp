@@ -110,7 +110,7 @@ namespace ams::mitm::applet {
      * Same buffer rules as UsbSendBuffer: 0x1000-aligned, cached memory.
      * The buffer must stay untouched until UsbWaitAsync returns. */
     bool UsbPostAsync(const void *buf, size_t len, u32 *out_urb);
-    bool UsbWaitAsync(u32 urb, size_t *out_sent);
+    bool UsbWaitAsync(u32 urb, size_t *out_sent, bool viewer_gone = false);
     /* v0.7.12: the viewer says goodbye ("SFTQ" on the OUT endpoint) when it
      * closes, so a stream ends at once instead of after the 5 s timeout.
      * Called from the stream loop; UsbByeStop at the start and end of a
