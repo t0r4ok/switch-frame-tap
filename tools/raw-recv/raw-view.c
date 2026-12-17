@@ -570,48 +570,62 @@ static int g_hwdec = 1;
 /* ---- v0.3: game audio ------------------------------------------------------
  * The console sends the sound since the last frame as its own packet before
  * each frame (~16 ms, 3 KB). The reader thread queues it on the sound device
- * directly: playback starts once ~40 ms are buffered (and waits for that again
- * after running dry), and if more than ~120 ms pile up the queue is cleared,
- * so the sound cannot drift behind the picture. M mutes. */
+ * directly. Keep playback adaptation independent of the recorder. */
+#include "audio-buffer.h"
 static SDL_AudioDeviceID g_adev = 0;
-static int g_a_paused = 1, g_mute = 0;
-static SDL_atomic_t g_volume = { 100 };   /* playback only; UI writes, reader thread reads */
-static volatile long g_a_bytes = 0, g_a_resyncs = 0, g_a_underruns = 0;
+static SDL_mutex *g_audio_lock;
+static int g_a_paused = 1, g_mute = 0, g_buffer = AB_BALANCED;
+static const char *const buffer_names[] = {"Low latency", "Balanced", "Stable", "Legacy"};
+static SDL_atomic_t g_volume = { 100 };
+static uint64_t g_a_bytes;
+static long g_a_resyncs, g_a_underruns, g_a_recoveries;
+static int g_rebuffer;
+static AudioBuffer g_ab;
 
-static void audio_packet(const uint8_t *d, uint32_t n, uint32_t rate, uint32_t ch)
+// Caller holds g_audio_lock, or the reader has already stopped.
+static void audio_reset(void)
 {
-    if (!g_adev || g_mute || rate != 48000 || ch != 2 || n % 4 != 0) return;
+    if (g_adev) {
+        SDL_PauseAudioDevice(g_adev, 1);
+        SDL_ClearQueuedAudio(g_adev);
+    }
+    g_a_paused = 1;
+    g_rebuffer = 0;
+    ab_reset(&g_ab, g_buffer);
+}
+
+static void audio_packet(const uint8_t *d, uint32_t n, uint32_t rate, uint32_t ch, uint32_t seq)
+{
+    static uint8_t shorter[65536];
+    if (rate != 48000 || ch != 2 || !n || n > sizeof(shorter) || n % 4) return;
+    SDL_LockMutex(g_audio_lock);
+    if (!g_adev || g_mute) { SDL_UnlockMutex(g_audio_lock); return; }
     const int volume = SDL_AtomicGet(&g_volume);
-    const Uint32 bps = 48000 * 4;
-    /* v0.7.24 (#95): the cushion grows when the sound keeps running dry - a
-     * console whose stream loop takes 90 ms now and then (1080p docked) sends
-     * the sound in bursts, and 40 ms ran out about once a second, then the
-     * burst went over 120 ms and was thrown away. Each run-dry adds 20 ms (up
-     * to 160), a minute without one takes 10 back; "too far behind" moves
-     * with it. Steady sound keeps the 40 ms it had. */
-    static Uint32 cushion_ms = 40;
-    static Uint64 last_dry = 0;
-    const Uint64 now_ms = SDL_GetTicks64();
-    if (cushion_ms > 40 && now_ms - last_dry > 60000) {
-        cushion_ms -= 10;
-        last_dry = now_ms;
-        fprintf(stderr, "\naudio: cushion %u ms (a minute without running dry)\n", (unsigned)cushion_ms);
+    const Uint64 now = SDL_GetTicks64();
+    if (ab_break(&g_ab, seq, now)) {
+        audio_reset();
+        ++g_a_resyncs;
     }
     Uint32 q = SDL_GetQueuedAudioSize(g_adev);
-    if (!g_a_paused && q == 0) {               /* ran dry: build the cushion again */
+    const int dry = !g_a_paused && !q;
+    if (dry) {
         SDL_PauseAudioDevice(g_adev, 1);
-        g_a_paused = 1;
-        g_a_underruns++;
-        if (cushion_ms < 160 && now_ms - last_dry < 30000) {
-            cushion_ms += 20;
-            fprintf(stderr, "\naudio: cushion %u ms (the sound ran dry twice in 30 s)\n", (unsigned)cushion_ms);
-        }
-        last_dry = now_ms;
+        g_a_paused = g_rebuffer = 1;
+        ++g_a_underruns;
     }
-    if (q > bps * (cushion_ms + 80) / 1000) {  /* too far behind the picture: start over */
+    ab_packet(&g_ab, seq, now, n / 4, q / 192, dry);
+    if (q > 192 * (g_ab.target + (g_buffer == AB_LEGACY ? 80 : 160))) {
+        SDL_PauseAudioDevice(g_adev, 1);
         SDL_ClearQueuedAudio(g_adev);
-        q = 0;
-        g_a_resyncs++;
+        g_a_paused = 1;
+        g_ab.speed = q = 0;
+        ++g_a_resyncs;
+    }
+    g_a_bytes += n;
+    if (g_a_paused) g_ab.speed = 0;
+    if (g_ab.speed) {
+        n = 4 * ab_shorten(d, n / 4, g_ab.speed, shorter);
+        d = shorter;
     }
     if (volume == 100) {
         SDL_QueueAudio(g_adev, d, n);
@@ -626,11 +640,12 @@ static void audio_packet(const uint8_t *d, uint32_t n, uint32_t rate, uint32_t c
             SDL_QueueAudio(g_adev, scaled, len);
         }
     }
-    g_a_bytes += n;
-    if (g_a_paused && q + n >= bps * cushion_ms / 1000) {
+    if (g_a_paused && SDL_GetQueuedAudioSize(g_adev) >= 192 * g_ab.target) {
+        if (g_rebuffer) { ++g_a_recoveries; g_rebuffer = 0; }
         SDL_PauseAudioDevice(g_adev, 0);
         g_a_paused = 0;
     }
+    SDL_UnlockMutex(g_audio_lock);
 }
 static void on_sigint(int s) { (void)s; g_quit = 1; }
 #include "record.h"            /* v0.5: R records the stream to MP4 */
@@ -786,6 +801,7 @@ static void prefs_load(void)
         if (sscanf(line, "compression_cleanup=%d", &hm) == 1 && hm >= 0 && hm <= 3) g_cleanup = hm;
 #endif
         if (sscanf(line, "smooth_pacing=%d", &hm) == 1) g_pacing = hm != 0;
+        if (sscanf(line, "audio_buffer=%d", &hm) == 1 && hm >= 0 && hm <= AB_LEGACY) g_buffer = hm;
         if (sscanf(line, "volume=%d", &hm) == 1 && hm >= 0 && hm <= 100) SDL_AtomicSet(&g_volume, hm);
         if (sscanf(line, "upscaler=%127s", v) == 1) up_set_by_key(v);
         if (sscanf(line, "fsr_sharpness=%d", &hm) == 1 && hm >= 0 && hm <= 100) g_fsr_sharpness = hm;
@@ -830,6 +846,7 @@ static void prefs_load_volume(void)
     if (!f) return;
     while (fgets(line, sizeof(line), f)) {
         int volume;
+        if (sscanf(line, "audio_buffer=%d", &volume) == 1 && volume >= 0 && volume <= AB_LEGACY) g_buffer = volume;
         if (sscanf(line, "volume=%d", &volume) == 1 && volume >= 0 && volume <= 100) SDL_AtomicSet(&g_volume, volume);
     }
     fclose(f);
@@ -913,6 +930,7 @@ static void prefs_save(void)
     if (!f) return;
     fprintf(f, "connection=%s\nlast_ip=%s\nstats_overlay=%d\nvsync=%d\nupscaler=%s\nhwdec=%d\nlock_aspect=%d\norientation=%d\norient_button=%d\norient_cycle=%d\nchromeless=%d\nalways_on_top=%d\npicture=%d,%d,%d,%d,%d\n", g_conn == CONN_NET ? "network" : "usb", g_last_ip, g_hud, g_vsync, up_key[g_upscaler], g_hwdec, g_lock_aspect, g_orient, g_orient_btn, g_orient_cycle & 0x0F, g_chromeless, g_always_on_top,
             g_pic.bright, g_pic.contrast, g_pic.sat, g_pic.gamma10, g_pic.sharp);
+    fprintf(f, "audio_buffer=%d\n", g_buffer);
     fprintf(f, "volume=%d\n", SDL_AtomicGet(&g_volume));
     fprintf(f, "fsr_sharpness=%d\n", g_fsr_sharpness);
     fprintf(f, "compression_cleanup=%d\n", g_cleanup);
@@ -1470,7 +1488,7 @@ static int reader_main(void *arg)
             if (read_exact(abuf, hdr.length, 5000) != (int)hdr.length) continue;
             if (hdr.flags & SFT_FLAG_REPORT) { report_packet(abuf, hdr.length, hdr.height == 1); continue; }   /* v0.7.24 */
             if (hdr.flags & SFT_FLAG_STATUS) { status_packet(abuf, hdr.length); continue; }
-            audio_packet(abuf, hdr.length, hdr.width, hdr.height);
+            audio_packet(abuf, hdr.length, hdr.width, hdr.height, hdr.kind);
             rec_audio(abuf, hdr.length, hdr.width, hdr.height, t);
             continue;
         }
@@ -1509,6 +1527,7 @@ static void reader_start(void)
     g_rd_stop = 0;
     SDL_AtomicSet(&g_console_takes_pad, 0);
     key_request();                     /* v0.7.13: tells the console this viewer can ask */
+    audio_reset();
     g_rd = SDL_CreateThread(reader_main, "usb-reader", NULL);
     pad_start();                       /* v0.7.20 */
 }
@@ -1521,6 +1540,7 @@ static void reader_stop(void)
     SDL_LockMutex(g_qm); SDL_CondSignal(g_q_put); SDL_UnlockMutex(g_qm);
     SDL_WaitThread(g_rd, NULL);
     g_rd = NULL;
+    audio_reset();
     g_qh = g_qn = 0;
 }
 
@@ -2308,10 +2328,22 @@ static void act_render_scale(void)
     fprintf(stderr, "\nupscaler: %s\n", t);
 }
 
+static void act_buffer(int mode)
+{
+    if (mode == g_buffer || mode < 0 || mode > AB_LEGACY) return;
+    SDL_LockMutex(g_audio_lock);
+    g_buffer = mode;
+    audio_reset();
+    SDL_UnlockMutex(g_audio_lock);
+    prefs_save();
+}
+
 static void act_mute(int mute)
 {
+    SDL_LockMutex(g_audio_lock);
     g_mute = mute;
-    if (g_adev) { SDL_ClearQueuedAudio(g_adev); SDL_PauseAudioDevice(g_adev, 1); g_a_paused = 1; }
+    audio_reset();
+    SDL_UnlockMutex(g_audio_lock);
     fprintf(stderr, "\naudio %s\n", g_mute ? "muted" : "on");
 }
 
@@ -3147,6 +3179,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
         apply_always_on_top(win);
     }
     watchdog_start();
+    SDL_LockMutex(g_audio_lock);
     /* v0.3: the sound device (opened paused; audio_packet starts it) */
     if (SDL_InitSubSystem(SDL_INIT_AUDIO) == 0) {
         SDL_AudioSpec want = {0}, have = {0};
@@ -3173,6 +3206,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     } else {
         fprintf(stderr, "audio: %s\n", SDL_GetError());
     }
+    SDL_UnlockMutex(g_audio_lock);
     vsync_apply(ren);   /* v0.7.11: V, remembered */
     SDL_RendererInfo ri;
     if (SDL_GetRendererInfo(ren, &ri) == 0) {
@@ -3207,7 +3241,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
     unsigned fence_n = 0, last_qp = 0, quality_word = 0;
     long w_shown = 0, w_skipped = 0, w_dec0 = 0, w_lat_n = 0, w_age_n = 0; double w_bytes0 = 0, w_lat = 0, w_age = 0, w_gap = 0, w_draw = 0, w_dec_ms0 = 0;
     int w_qmax_seen = 0;
-    long w_a_bytes0 = 0;
+    uint64_t w_a_bytes0 = 0;
     char title[512];
 
     while (!g_quit) {
@@ -3424,20 +3458,28 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                 snprintf(title, sizeof(title), "Switch Frame Tap  %ux%u  %.1f fps  %.0f Mbps  pc %.1f ms  console %.1f ms%s",
                          W, H, w_shown / secs, mbps, w_lat_n ? w_lat / w_lat_n : 0.0, w_age_n ? w_age / w_age_n : 0.0, rs);
                 if (W) SDL_SetWindowTitle(win, title);
-                const double a_kbs = (g_a_bytes - w_a_bytes0) / 1024.0 / secs;
+                SDL_LockMutex(g_audio_lock);
+                const uint64_t audio_bytes = g_a_bytes;
+                const long underruns = g_a_underruns, resets = g_a_resyncs, recovered = g_a_recoveries;
+                const unsigned goal = g_ab.target, jitter = g_ab.jitter, speed = g_ab.speed;
+                SDL_UnlockMutex(g_audio_lock);
+                const double a_kbs = (audio_bytes - w_a_bytes0) / 1024.0 / secs;
                 const double a_q = g_adev ? SDL_GetQueuedAudioSize(g_adev) / 192.0 : 0.0;
                 fprintf(stderr, "[%7.1f s] decoded %.1f fps, shown %.1f fps, skipped %ld, %.0f Mbps | pc %.1f ms, console %.1f ms | decode %.2f ms (max %.1f), draw+vsync %.1f ms, worst gap %.1f ms, usb queue max %d | audio %.0f KB/s, %.0f ms queued, %ld underruns, %ld resyncs%s\n",
                         (double)(now - t_start) / (double)freq, dec / secs, w_shown / secs, w_skipped, mbps,
                         w_lat_n ? w_lat / w_lat_n : 0.0, w_age_n ? w_age / w_age_n : 0.0,
                         dms, s_dec_max, w_shown ? w_draw / w_shown : 0.0, w_gap, w_qmax_seen,
-                        a_kbs, a_q, (long)g_a_underruns, (long)g_a_resyncs, g_mute ? " (muted)" : "");
+                        a_kbs, a_q, underruns, resets, g_mute ? " (muted)" : "");
+                fprintf(stderr, "playback: %s target %u ms, jitter %u ms, correction +%.2f%%, recoveries %ld\n",
+                        buffer_names[g_buffer], goal, jitter, speed / 100.0, recovered);
                 {
                     hud_sec hs = { 0 };
                     hs.fps = w_shown / secs; hs.dec_fps = dec / secs; hs.mbps = mbps;
                     hs.pc = w_lat_n ? w_lat / w_lat_n : 0.0; hs.con = w_age_n ? w_age / w_age_n : 0.0;
                     hs.dec_ms = dms; hs.dec_max = s_dec_max; hs.draw_ms = w_shown ? w_draw / w_shown : 0.0; hs.gap_max = w_gap;
                     hs.a_kbs = a_kbs; hs.a_q = a_q; hs.skipped = w_skipped; hs.lost = s_lost; hs.keyframes = s_keyframes;
-                    hs.underruns = g_a_underruns; hs.resyncs = g_a_resyncs; hs.sessions = s_sessions; hs.packets = s_packets;
+                    hs.audio_goal = goal; hs.jitter = jitter; hs.speed = speed; hs.recovered = recovered;
+                    hs.underruns = underruns; hs.resyncs = resets; hs.sessions = s_sessions; hs.packets = s_packets;
                     hs.qmax = w_qmax_seen; hs.w = (int)W; hs.h = (int)H;
                     hs.qp = last_qp;
                     hs.target = (quality_word >> 20) & 63;
@@ -3472,7 +3514,7 @@ static int run_live(libusb_context *ctx, SDL_Window *win, SDL_Renderer *ren, int
                         slow_secs = 0;
                     }
                 }
-                w_a_bytes0 = g_a_bytes;
+                w_a_bytes0 = audio_bytes;
                 t_win = now; w_shown = w_skipped = 0; w_dec0 = s_decoded; w_bytes0 = s_bytes; w_dec_ms0 = s_dec_ms;
                 w_lat = w_age = w_gap = w_draw = 0; w_lat_n = w_age_n = 0; s_dec_max = 0; g_qmax = 0; w_qmax_seen = 0;
             }
@@ -3647,6 +3689,8 @@ static int run_check(const char *net_host)
 int main(int argc, char **argv)
 {
     int swap_rb = 0, scale = 1, headless = 0, low_latency = 1, threads = 2;   /* v0.7.11: one decode thread unless --threads */
+    g_audio_lock = SDL_CreateMutex();
+    if (!g_audio_lock) return 1;
     pad_cfg_defaults();                    /* v0.7.20 */
     long max_frames = 0;
     int check = 0;
