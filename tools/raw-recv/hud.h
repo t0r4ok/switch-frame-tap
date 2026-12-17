@@ -32,6 +32,8 @@ static hud_sring h_fps_s, h_mbps_s;
 typedef struct {
     double fps, dec_fps, mbps, pc, con, dec_ms, dec_max, draw_ms, gap_max, a_kbs, a_q;
     long skipped, lost, keyframes, underruns, resyncs, sessions, packets;
+    unsigned audio_goal, jitter, speed;
+    long recovered;
     int qmax, w, h, have;
     unsigned qp, target, fallback;
     double fence;
@@ -302,7 +304,7 @@ static void hud_draw(SDL_Renderer *ren, int W, int H, const char *conn, const ch
     } else if (g_hud == HUD_GRAPHS || g_hud == HUD_FULL) {
         const int full = g_hud == HUD_FULL;
         const int px = ix, py = 8, pw = full ? 452 : 392;
-        const int ph = full ? 642 : 314;
+        const int ph = full ? 684 : 314;
         ui_rrect(ren, px, py, pw, ph, 14, hud_panel);
         /* three numbers: frames, delay, bitrate */
         const int hw = (pw - 28 - 16) / 3;
@@ -351,9 +353,9 @@ static void hud_draw(SDL_Renderer *ren, int W, int H, const char *conn, const ch
             gy += 8;
             char ut[64];
             up_hud_text(ut, sizeof(ut));
-            char v[18][48];
-            const char *k[18] = { "Picture", "Connection", "Decoder", "Draw", "Upscaling", "Worst gap", "Skipped", "Packets lost",
-                                  "Keyframes", "Queue max", "Sound", "Sound buffer", "Underruns", "Recording", "Frame QP", "GPU fence", "Cleanup", "Colour pass" };
+            char v[22][48];
+            const char *k[22] = { "Picture", "Connection", "Decoder", "Draw", "Upscaling", "Worst gap", "Skipped", "Packets lost",
+                                  "Keyframes", "Queue max", "Sound", "Sound buffer", "Dry (resets)", "Recording", "Frame QP", "GPU fence", "Cleanup", "Colour pass", "Buffer target", "Jitter", "Correction", "Recovered" };
             snprintf(v[0], 48, "%dx%d H.264", g_hs.w, g_hs.h);
             snprintf(v[1], 48, "%s", conn);
             snprintf(v[2], 48, "%.2f ms %s", g_hs.dec_ms, g_dec_mode);
@@ -376,7 +378,11 @@ static void hud_draw(SDL_Renderer *ren, int W, int H, const char *conn, const ch
             snprintf(v[16], 48, "%s", g_cleanup && !g_cleanup_active ? "Inactive" : cleanup_names[g_cleanup_active]);
             if (g_colour_ms >= 0 && (g_cleanup_active || g_up.active)) snprintf(v[17], 48, "%.3f ms", g_colour_ms);
             else strcpy(v[17], "-");
-            for (int i = 0; i < 18; i++) {
+            snprintf(v[18], 48, "%s %u ms", buffer_names[g_buffer], g_hs.audio_goal);
+            snprintf(v[19], 48, "%u ms", g_hs.jitter);
+            snprintf(v[20], 48, "+%.2f%%", g_hs.speed / 100.0);
+            snprintf(v[21], 48, "%ld", g_hs.recovered);
+            for (int i = 0; i < 22; i++) {
                 const int cx = (i & 1) ? c2 : c1, ry = gy + (i / 2) * 21;
                 text_draw(ren, k[i], cx + 2, ry, 12, 0, hud_dim, 0);
                 char vv[48];

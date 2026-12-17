@@ -2,6 +2,13 @@
 #include "applet_mitm_inplace.hpp"
 
 int main() {
+    constexpr uint64_t fences[] = {UINT64_C(27) << 32, UINT64_C(28) << 32, UINT64_C(192) << 32};
+    static_assert(inplace::LegacyReady(true, true, 2, fences));
+    static_assert(!inplace::LegacyReady(false, true, 2, fences));
+    static_assert(!inplace::LegacyReady(true, false, 1, fences));
+    static_assert(!inplace::LegacyReady(true, true, 0, fences));
+    static_assert(!inplace::LegacyReady(true, true, 3, fences));
+    static_assert(!inplace::LegacyReady(true, true, 5, fences));
     inplace::Retry slots[2] = {};
     auto &r = slots[0];
     const unsigned waits[] = {3, 15, 60};

@@ -56,7 +56,7 @@ static void ui_page(int page);
 
 enum { H_NONE, H_SETTINGS, H_CLOSE, H_BACKDROP, H_CONN, H_IP, H_FULL, H_VSYNC, H_PACING, H_ASPECT, H_ORIENT, H_ORIENTBTN,
        H_ORIENTCYCLE, H_CHROMELESS, H_UPS, H_HUD, H_HWDEC,
-       H_PIC, H_PIC_RESET, H_SOUND, H_VOLUME, H_REC, H_PANEL, H_CLEANUP, H_FSR_SHARP, H_SUPPORT, H_SCROLL,
+       H_PIC, H_PIC_RESET, H_SOUND, H_VOLUME, H_BUFFER, H_REC, H_PANEL, H_CLEANUP, H_FSR_SHARP, H_SUPPORT, H_SCROLL,
        H_WIN_MIN, H_WIN_MAX, H_WIN_CLOSE, H_UPD, H_UPD_BETA, H_UPD_AUTO, H_PIN, H_REC1, H_PAD, H_PADKB,
        H_PADMENU, H_PADBACK, H_PADMOUSE, H_PADTAB, H_PADBIND, H_PADMBTN, H_PADMODE, H_PADINV, H_PADSL, H_PADCHANGE,
        H_PADSWAP, H_PADRESET, H_DOCK, H_DRIVER, H_REPORT, H_HELP, H_RECDIR, H_SETCAT };
@@ -871,6 +871,13 @@ static void ui_drawer(SDL_Renderer *ren, float x0, float y0, float pw, float ph)
         ui_section(ren, cxi, &y, "SOUND");
         {
             const float h = ui_d(48);
+            const float bh = ui_d(94);
+            ui_row(H_BUFFER, 0, y, bh);
+            if (ui_focused(H_BUFFER, 0)) ui_rrect(ren, cxi - ui_d(12), y - 2, cwi + ui_d(24), bh + 4, ui_d(10), UI_SURF2);
+            text_draw(ren, "Audio buffering", (int)cxi, (int)(y + ui_d(2)), ui_px(17), 0, UI_INK, 0);
+            ui_text_fit(ren, "Low latency for faster response, Stable for fewer dropouts", (int)cxi, (int)(y + ui_d(24)), ui_px(13), 0, UI_DIM, 0, (int)cwi);
+            ui_seg(ren, xri, 0, y + ui_d(48), buffer_names, 4, g_buffer, H_BUFFER, 13, cwi);
+            y += bh + ui_d(4);
             ui_row(H_SOUND, 0, y, h);
             ui_label(ren, cxi, y, h, "Game sound", g_mute ? "Muted (M)" : "On (M mutes)", ui_focused(H_SOUND, 0), cwi);
             ui_toggle(ren, xri, y + ui_d(12), !g_mute, H_SOUND, 1);
@@ -1802,6 +1809,7 @@ static void ui_change(SDL_Window *win, SDL_Renderer *ren, int id, int arg, int d
         act_volume(d == 0 ? 100 : SDL_AtomicGet(&g_volume) + d * 5);
         prefs_save();
         break;
+    case H_BUFFER: act_buffer((g_buffer + (d < 0 ? 3 : 1)) % 4); break;
     case H_SOUND: act_mute(!g_mute); break;
     case H_REC: if (d == 0) act_record(win); break;
     case H_UPD: if (d == 0) act_update(); break;
@@ -1949,6 +1957,7 @@ static int ui_event(SDL_Window *win, SDL_Renderer *ren, const SDL_Event *e)
             case H_FSR_SHARP: g_ui_drag = H_FSR_SHARP; g_ui_drag_arg = 0; ui_slide(g_ui_mx); prefs_mark_dirty(); break;
             case H_PIC_RESET: g_pic = pic_default; prefs_save(); break;
             case H_VOLUME: g_ui_drag = H_VOLUME; g_ui_drag_arg = 0; ui_slide(g_ui_mx); prefs_mark_dirty(); break;
+            case H_BUFFER: act_buffer(h->arg); break;
             case H_SOUND: act_mute(!h->arg); break;
             case H_REC: act_record(win); break;
             case H_SUPPORT: SDL_OpenURL("https://buymeacoffee.com/papux200"); break;

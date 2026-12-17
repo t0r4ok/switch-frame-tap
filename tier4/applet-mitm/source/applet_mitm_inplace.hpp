@@ -2,6 +2,16 @@
 #include <stdint.h>
 
 namespace inplace {
+    constexpr bool LegacyReady(bool coherent, bool fresh, unsigned n, const uint64_t *fences) {
+        if (!coherent || !fresh || !n || n > 4) return false;
+        for (unsigned i = 0; i < n; ++i) {
+            if ((fences[i] >> 32) >= 192) return false;
+        }
+        return true;
+    }
+
+    enum Copy { Required, MissingId, Cooldown, Failed, Count };
+
     // Count opportunities for this slot only. Other slots can have different
     // nvmap objects. Stop after four consecutive failures until reattach.
     struct Retry {

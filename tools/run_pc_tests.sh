@@ -24,6 +24,8 @@ tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 
 echo "switch-frame-tap PC-side checks"
+run "adaptive playback latency, discontinuities and stereo correction" \
+    bash -c "gcc -std=c11 -Wall -Wextra -Werror tools/raw-recv/audio-buffer-test.c -o $tmp/audio_buffer_test && $tmp/audio_buffer_test"
 run "concurrent audout PCM mixing, bounds and sample clock" \
     bash -c "g++ -std=c++20 -Wall -Wextra -Werror -Itier4/applet-mitm/source tier4/applet-mitm/test/audio_mix_test.cpp -o $tmp/audio_mix_test && $tmp/audio_mix_test"
 run "arm-file parser (whole tokens, numbers)" \

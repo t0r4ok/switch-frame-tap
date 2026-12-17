@@ -6610,6 +6610,8 @@ namespace ams::mitm::applet {
             s32 ip_last_slot = -1;
             const char *ip_last_stage = "";
             u32 ip_frames = 0, ip_fails = 0;
+            u32 copies[inplace::Count] = {};
+            inplace::Copy copy_reason = inplace::Required;
             u32 ip_logged = 0;
             NvfCtx x = {};
             bool efd_open = false, keep_open = false;
@@ -7443,6 +7445,7 @@ namespace ams::mitm::applet {
                         if (picked < 0) { break; }
                         present_tick = armGetSystemTick();
                         this->Calibrate(dbg, seen, picked);
+                        copy_reason = inplace::Required;
                         if (!this->ReadSlot(dbg, this->SlotAddr(slot_base, picked), read_ns, sig)) { return false; }
                         if (!this->SeedTorn(dbg)) {
                             ++pick_seeded;
@@ -7462,7 +7465,8 @@ namespace ams::mitm::applet {
                  * in a newer slot the GPU had not finished - still holding
                  * the picture from three presents back. Run O: 17 frames in
                  * 3000 matching the frame two before them (A, B, A, B). */
-                u32 now = 0, fn = 0;
+                u32 now = 0, fn = 0, snapshot = 0;
+                bool coherent = false;
                 u64 fence[4] = {};
                 s32 slot = -1;
                 for (u32 tries = 0; tries < 8; ++tries) {
@@ -7479,11 +7483,22 @@ namespace ams::mitm::applet {
                     cap_crop_o = g_queue_crop_o.load(std::memory_order_relaxed);
                     cap_crop_ow = g_queue_crop_ow.load(std::memory_order_relaxed);
                     std::atomic_thread_fence(std::memory_order_acquire);
-                    if (g_queue_seq.load(std::memory_order_relaxed) == s1) { break; }
+                    if (g_queue_seq.load(std::memory_order_relaxed) == s1) {
+                        coherent = true;
+                        snapshot = s1;
+                        break;
+                    }
                 }
-                if (now != seen) { this->WaitPresentFence(fn, fence); }
+                const bool fresh = now != seen;
+                if (fresh) { this->WaitPresentFence(fn, fence); }
                 if (dropped != nullptr && now - seen > 1) { *dropped += now - seen - 1; }
                 seen = now;
+                copy_reason = inplace::Required;
+                // The wait may time out. Recheck every fence and ensure no
+                // newer present replaced this snapshot before pinning it.
+                if (ip_ready && !ip_hold && inplace::LegacyReady(coherent, fresh, fn, fence) &&
+                    FenceState(fn, fence) == 1 && g_queue_seq.load(std::memory_order_acquire) == snapshot &&
+                    InPlace(dbg, slot_base, slot, now, read_ns, sig)) { return true; }
                 this->Calibrate(dbg, now, slot);
                 return this->ReadSlot(dbg, this->SlotAddr(slot_base, slot), read_ns, sig);
             }
@@ -7555,7 +7570,11 @@ namespace ams::mitm::applet {
              * present, never encode the previous contents of the staging slot. */
             bool InPlace(::ams::svc::Handle dbg, u64 slot_base, s32 slot, u32 count, u64 *read_ns, u32 *sig) {
                 const u32 id = InPlaceId(slot);
-                if (!ip_ready || ip_hold || !id || !ip_retry[slot].Try()) { return false; }
+                copy_reason = inplace::Required;
+                if (!ip_ready || ip_hold) { return false; }
+                if (!id) { copy_reason = inplace::MissingId; return false; }
+                if (!ip_retry[slot].Try()) { copy_reason = inplace::Cooldown; return false; }
+                copy_reason = inplace::Failed;
                 const u64 t0 = armTicksToNs(armGetSystemTick());
                 alignas(64) u8 probe[64];
                 if (!DbgRead(dbg, probe, slot_base, sizeof(probe))) { return false; }
@@ -7590,6 +7609,7 @@ namespace ams::mitm::applet {
 
             bool ReadSlot(::ams::svc::Handle dbg, u64 base, u64 *read_ns, u32 *sig) {
                 const u64 t0 = armTicksToNs(armGetSystemTick());
+                ++copies[copy_reason];
                 last_read = base;
                 mid_poll_ns = 0;
                 /* v0.7.14: never past the capture region (the first frame is
@@ -9055,11 +9075,13 @@ namespace ams::mitm::applet {
                 const u64 t1 = armTicksToNs(armGetSystemTick());
                 /* pipelined, frame i goes to the picture frame i-1 is NOT being encoded from */
                 const u32 k = pipe ? (i & 1) : 0;
+                const bool copied = !s.ip_handle;
                 if (!s.Vic("ns:vic", curs[k])) { why = "VIC did not complete"; end = StreamEnd::Failed; break; }
                 last_vic = i;
                 /* M99: a screenshot from the frame just read (the stream
                  * pauses while the PNG is written, ~0.5 s) */
-                if (live && TakeShotRequest()) { static_cast<void>(ShotFromSession(s)); }
+                // A request arriving after ip_hold must wait for a fresh copy.
+                if (live && copied && TakeShotRequest()) { static_cast<void>(ShotFromSession(s)); }
                 const u64 t2 = armTicksToNs(armGetSystemTick());
 
                 /* collect frame i-1 before touching the setups or the bitstream */
@@ -9299,9 +9321,11 @@ namespace ams::mitm::applet {
                 if (pending) { UvcWaitSent(); ++sent; pending = false; }
                 UvcLogStats("nvstream");
             }
-            if (pending && end != StreamEnd::ViewerGone) {   /* a gone viewer's transfer was cancelled */
+            // The OUT worker only signals goodbye. It does not cancel the
+            // IN transfer. Finish it before the next session reuses the stage.
+            if (pending) {
                 size_t got = 0;
-                if (UsbWaitAsync(urb, std::addressof(got))) { ++sent; }
+                if (UsbWaitAsync(urb, std::addressof(got), end == StreamEnd::ViewerGone)) { ++sent; }
             }
             g_vic_quiet = false;
             const u64 wall = armTicksToNs(armGetSystemTick()) - loop_t0;
@@ -9358,6 +9382,8 @@ namespace ams::mitm::applet {
                     static_cast<unsigned long long>(s_enc / nd / 1000), static_cast<unsigned long long>(s_copy / nd / 1000),
                     static_cast<unsigned long long>(s_usb / nd / 1000), static_cast<unsigned long long>(m_work / 1000));
             if (g_stream_inplace) { LogLine("   nvstream: in place: %u frames, %u pin failures", s.ip_frames, s.ip_fails); }
+            LogLine("   nvstream: copy attempts: required %u, no nvmap ID %u, retry backoff/disabled %u, probe or pin failed %u",
+                    s.copies[inplace::Required], s.copies[inplace::MissingId], s.copies[inplace::Cooldown], s.copies[inplace::Failed]);
             if (s.ip_fails) {
                 LogLine("   nvstream: last pin failure: slot %d id %u %s rc=%#x nverr=%u",
                         s.ip_last_slot, s.ip_last_id, s.ip_last_stage, s.ip_last_rc, s.ip_last_err);
